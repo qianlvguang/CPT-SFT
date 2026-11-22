@@ -15,26 +15,28 @@ TRAINING_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 CPT27B_DIR="$TRAINING_DIR/cpt_27b"
 
 WORK_DIR=${WORK_DIR:-"${TMPDIR:-/tmp}/cpt_sft_flash_pipeline"}
+MODEL_FAMILY=${MODEL_FAMILY:-qwen35_27b} # qwen35_27b | qwen38_flash_next
 MODEL=${MODEL:-/data/autovision-cfs/autovision-notebook/algo4/models/Qwen3.5-27B}
+FLASH_NEXT_MODEL=${FLASH_NEXT_MODEL:-Qwen/Qwen3.8-Flash-Next}
 BACKEND=${BACKEND:-megatron}          # megatron | swift
 CPT_TUNER_TYPE=${CPT_TUNER_TYPE:-full} # full | lora
 SFT_ARM=${SFT_ARM:-ood_plus_qa_cot}   # unified | ood_only | ood_plus_qa_direct | ood_plus_qa_cot
 COT_MODE=${COT_MODE:-mock}            # mock | vllm
-COT_MODE_VER=${COT_MODE_VER:-internalized} # internalized (v0.4) | rag_citation (v0.3)
+COT_MODE_VER=${COT_MODE_VER:-template_rule_v05} # template_rule_v05 | internalized | rag_citation
 IMG_V2_MODE=${IMG_V2_MODE:-mock}      # mock | vllm_omni
 SMOKE=${SMOKE:-0}
 DRY_RUN=${DRY_RUN:-1}
 DEMO=${DEMO:-0}
 
-if [[ "$MODEL" == *Flash-Next* || "$MODEL" == *qwen4_exp* ]]; then
-  echo 'Use training/swift/train_b300_swift.sh for Qwen3.8-Flash-Next; Flash pipeline targets 27B.' >&2
+if [[ "$MODEL_FAMILY" == "qwen35_27b" && ( "$MODEL" == *Flash-Next* || "$MODEL" == *qwen4_exp* ) ]]; then
+  echo 'Use MODEL_FAMILY=qwen38_flash_next (or training/flash_next/run_flash_next_b300.sh) for Qwen3.8-Flash-Next; default 27B branch targets Qwen3.5-27B.' >&2
   exit 2
 fi
 
 if [[ "$DEMO" == "1" || ( -z ${V1_V4_INPUTS:-} && "$DRY_RUN" == "1" ) ]]; then
   V1_V4_INPUTS=${V1_V4_INPUTS:-"$SCRIPT_DIR/examples/v1_v4_legacy_sample.jsonl"}
   WIKI_CPT_INPUTS=${WIKI_CPT_INPUTS:-"$SCRIPT_DIR/examples/cpt_mm_6ch_example.jsonl"}
-  if [[ "$COT_MODE_VER" == "internalized" ]]; then
+  if [[ "$COT_MODE_VER" == "internalized" || "$COT_MODE_VER" == "template_rule_v05" ]]; then
     QA_RAW_INPUT=${QA_RAW_INPUT:-"$SCRIPT_DIR/examples/qa_kb_v04_example.jsonl"}
   else
     QA_RAW_INPUT=${QA_RAW_INPUT:-"$SCRIPT_DIR/examples/qa_kb_raw_example.jsonl"}
@@ -56,6 +58,8 @@ read -r -a wiki_arr <<< "$WIKI_CPT_INPUTS"
 
 COT_DIR="$WORK_DIR/step0_qa_cot_v04"
 V2_IMG_DIR="$WORK_DIR/step0_v2_images"
+TPL_DIR="$WORK_DIR/step0_templates"
+V6_EDIT_DIR="$WORK_DIR/step0_v6_edit"
 REFACTOR_DIR="$WORK_DIR/step1_v1_v4_refactored"
 MIDTRAIN_DATA_DIR="$WORK_DIR/step2_midtrain_bundle"
 CPT_OUT_DIR="$WORK_DIR/step2_midtrain_ckpt"
@@ -95,10 +99,32 @@ else
 fi
 "${v2_cmd[@]}" >/dev/null
 
+echo "=== [Step 1d] Auditing Templates & Generating Rule-Grounded SFT Triplets (template_rule_registry.py) ==="
+tpl_cmd=(python3 "$SCRIPT_DIR/template_rule_registry.py" --output-dir "$TPL_DIR" --batch-size "${BATCH_SIZE:-5000}")
+if [[ -n ${AUDIT_TEMPLATES_INPUT:-} ]]; then
+  tpl_cmd+=(--input "$AUDIT_TEMPLATES_INPUT")
+else
+  tpl_cmd+=(--demo)
+fi
+"${tpl_cmd[@]}" >/dev/null
+
+echo "=== [Step 1e] Building V6->v11 Line B CF & Audit Pairs (build_v6_edit_pairs.py) ==="
+v6_cmd=(python3 "$SCRIPT_DIR/build_v6_edit_pairs.py" --output-dir "$V6_EDIT_DIR" --batch-size "${BATCH_SIZE:-5000}")
+if [[ -n ${V6_EDIT_INPUTS:-} ]]; then
+  read -r -a v6_arr <<< "$V6_EDIT_INPUTS"
+  v6_cmd+=(--inputs "${v6_arr[@]}")
+  [[ -n ${V6_1_REF:-} ]] && v6_cmd+=(--v6-1-ref "$V6_1_REF")
+else
+  v6_cmd+=(--demo)
+fi
+"${v6_cmd[@]}" >/dev/null
+
 NEW_QA_INPUTS=${NEW_QA_INPUTS:-"$COT_DIR/qa_sft_mixed_8_2.jsonl $SCRIPT_DIR/examples/style_sft_example.jsonl"}
 read -r -a new_qa_arr <<< "$NEW_QA_INPUTS"
+[[ -s "$TPL_DIR/canonical/templates/template_sft_rule_scenarios.jsonl" ]] && new_qa_arr+=("$TPL_DIR/canonical/templates/template_sft_rule_scenarios.jsonl")
+[[ -s "$V6_EDIT_DIR/canonical/v6_edit_pairs/v6_line_b_sft_audit_pairs.jsonl" ]] && new_qa_arr+=("$V6_EDIT_DIR/canonical/v6_edit_pairs/v6_line_b_sft_audit_pairs.jsonl")
 
-echo "=== [Step 1c] Refactoring V1-V4 + Dual-Mode QA-CoT into Replay & Unified SFT ($SFT_ARM) ==="
+echo "=== [Step 1c] Refactoring V1-V4 + Dual-Mode QA-CoT & Rule Triplets into Replay & Unified SFT ($SFT_ARM) ==="
 refactor_cmd=(
   python3 "$SCRIPT_DIR/refactor_v1_v4_pipeline.py"
   --v1-v4-inputs "${v1_v4_arr[@]}"
@@ -110,6 +136,12 @@ refactor_cmd=(
 if [[ -n ${RAG_EVIDENCE_MAP:-} ]]; then
   refactor_cmd+=(--rag-evidence-map "$RAG_EVIDENCE_MAP")
 fi
+if [[ -n ${TEMPLATE_EXCLUSION_MAP:-} ]]; then
+  refactor_cmd+=(--template-exclusion-map "$TEMPLATE_EXCLUSION_MAP")
+fi
+if [[ -n ${SFT_MIXED_BUDGET:-} ]]; then
+  refactor_cmd+=(--sft-mixed-budget "$SFT_MIXED_BUDGET")
+fi
 if [[ "$DEMO_MODE" == "1" ]]; then
   refactor_cmd+=(--val-ratio 0.25 --sft-target-rows 24)
 elif [[ -n ${SFT_TARGET_ROWS:-} ]]; then
@@ -119,6 +151,12 @@ fi
 
 echo "=== [Step 2a] Building Instruct-Aware Mid-Training Bundle (30/35/15/20, <=25% synth, <=15% QA prose) ==="
 midtrain_inputs=("${wiki_arr[@]}" "$REFACTOR_DIR/cpt_v1_v4_replay.jsonl" "$V2_IMG_DIR/v2_packed_cpt_docs.jsonl" "$V2_IMG_DIR/v2_cf_neg_pairs.jsonl")
+if [[ -s "$V2_IMG_DIR/v2_derivative_pairs.jsonl" ]]; then
+  midtrain_inputs+=("$V2_IMG_DIR/v2_derivative_pairs.jsonl")
+fi
+if [[ -s "$V6_EDIT_DIR/canonical/v6_edit_pairs/v6_line_b_cpt_cf_pairs.jsonl" ]]; then
+  midtrain_inputs+=("$V6_EDIT_DIR/canonical/v6_edit_pairs/v6_line_b_cpt_cf_pairs.jsonl")
+fi
 if [[ -s "$COT_DIR/qa_midtrain_prose.jsonl" ]]; then
   midtrain_inputs+=("$COT_DIR/qa_midtrain_prose.jsonl")
 fi
@@ -141,10 +179,48 @@ elif [[ -n ${MIDTRAIN_TOTAL_ROWS:-} ]]; then
 fi
 "${midtrain_cmd[@]}" >/dev/null
 
-echo "=== [Step 2b] Single-Stage B300 Flash WSD Mid-Training & HF Export (DRY_RUN=$DRY_RUN) ==="
+echo "=== [Step 2b] Single-Stage B300 Flash WSD Mid-Training & HF Export (MODEL_FAMILY=$MODEL_FAMILY, DRY_RUN=$DRY_RUN) ==="
 FLASH_DECAY_ITERS=${STAGE2_DECAY_ITERS:-60}
 launch_flag="--dry-run"
 [[ "$DRY_RUN" == "0" ]] && launch_flag="--launch"
+
+if [[ "$MODEL_FAMILY" == "qwen38_flash_next" ]]; then
+  FN_MODEL="$FLASH_NEXT_MODEL"
+  if [[ "$MODEL" != *Qwen3.5-27B* && -n "$MODEL" ]]; then
+    FN_MODEL="$MODEL"
+  fi
+  fn_cpt_args=(
+    flash_cpt
+    --model "$FN_MODEL"
+    --dataset "$MIDTRAIN_DATA_DIR/midtrain_train.jsonl"
+    --val-dataset "$MIDTRAIN_DATA_DIR/midtrain_val.jsonl"
+    --output-dir "$CPT_OUT_DIR"
+    --storage-tier "${STORAGE_TIER:-share1}"
+  )
+  [[ "$SMOKE" == "1" ]] && fn_cpt_args+=(--smoke)
+  DRY_RUN="$DRY_RUN" LR_WSD_DECAY_ITERS="$FLASH_DECAY_ITERS" \
+    bash "$TRAINING_DIR/flash_next/run_flash_next_b300.sh" "${fn_cpt_args[@]}"
+  export_cmd=(swift export --model "$FN_MODEL" --adapters "$CPT_OUT_DIR/latest" --merge_lora true --output_dir "$CPT_EXPORT_DIR")
+
+  echo "=== [Step 3] Single Unified Dual-Mode SFT (Qwen3.8-Flash-Next, DRY_RUN=$DRY_RUN) ==="
+  fn_sft_args=(
+    flash_sft
+    --model "$CPT_EXPORT_DIR"
+    --dataset "$REFACTOR_DIR/sft_unified_train.jsonl"
+    --val-dataset "$REFACTOR_DIR/sft_unified_val.jsonl"
+    --output-dir "$SFT_OUT_DIR"
+    --storage-tier "${STORAGE_TIER:-share1}"
+  )
+  [[ "$SMOKE" == "1" ]] && fn_sft_args+=(--smoke)
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '%q ' "${export_cmd[@]}"; printf '\n'
+    DRY_RUN=1 bash "$TRAINING_DIR/flash_next/run_flash_next_b300.sh" "${fn_sft_args[@]}"
+    echo "=== Dual-Mode Eval Gate Reminder: evaluate $SFT_OUT_DIR under BOTH enable_thinking=true AND enable_thinking=false ==="
+    exit 0
+  fi
+  "${export_cmd[@]}"
+  DRY_RUN=0 exec bash "$TRAINING_DIR/flash_next/run_flash_next_b300.sh" "${fn_sft_args[@]}"
+fi
 
 BACKEND="$BACKEND" TUNER_TYPE="$CPT_TUNER_TYPE" SMOKE="$SMOKE" \
   bash "$CPT27B_DIR/run_cpt_27b_b300.sh" flash \
@@ -159,6 +235,13 @@ if [[ "$CPT_TUNER_TYPE" == "lora" ]]; then
   export_cmd=(swift export --model "$MODEL" --adapters "$CPT_OUT_DIR/latest" --merge_lora true --output_dir "$CPT_EXPORT_DIR")
 else
   export_cmd=(swift export --mcore_model "$CPT_OUT_DIR/latest" --to_hf true --torch_dtype bfloat16 --output_dir "$CPT_EXPORT_DIR")
+fi
+
+sft_epoch_flags=()
+if [[ "$SMOKE" != "1" ]]; then
+  sft_epoch_flags=(--num_train_epochs "${SFT_EPOCHS:-1}")
+else
+  sft_epoch_flags=(--max_steps "${SMOKE_STEPS:-20}")
 fi
 
 echo "=== [Step 3] Single Unified Dual-Mode SFT ($SFT_ARM Think-ON + Clean Direct Twins, DRY_RUN=$DRY_RUN) ==="
@@ -199,7 +282,9 @@ sft_cmd=(
   --lr_warmup_fraction 0.03
   --weight_decay 0.01
   --clip_grad 1.0
+  --save_total_limit "${SFT_SAVE_TOTAL_LIMIT:-6}"
   --save_safetensors true
+  "${sft_epoch_flags[@]}"
   --output_dir "$SFT_OUT_DIR"
 )
 

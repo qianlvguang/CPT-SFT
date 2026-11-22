@@ -16,10 +16,13 @@ FLASH_DIR="$TRAINING_DIR/flash"
 CPT27B_DIR="$TRAINING_DIR/cpt_27b"
 
 WORK_DIR=${WORK_DIR:-"${TMPDIR:-/tmp}/cpt_sft_lite_pipeline"}
+MODEL_FAMILY=${MODEL_FAMILY:-qwen35_27b} # qwen35_27b | qwen38_flash_next
 MODEL=${MODEL:-/data/autovision-cfs/autovision-notebook/algo4/models/Qwen3.5-27B}
+FLASH_NEXT_MODEL=${FLASH_NEXT_MODEL:-Qwen/Qwen3.8-Flash-Next}
 LITE_MODE=${LITE_MODE:-proportional_flash} # proportional_flash | sch_legacy
 LITE_RATIO=${LITE_RATIO:-0.15}
 OOD_SFT_DATASET=${OOD_SFT_DATASET:-"$SCRIPT_DIR/examples/lite_sch_kb_sample.jsonl"}
+SMOKE=${SMOKE:-0}
 DEMO=${DEMO:-0}
 DRY_RUN=${DRY_RUN:-1}
 
@@ -94,16 +97,51 @@ fi
 
 LITE_DATASET="$DATA_DIR/bundle_lite_compat/stage1_train.jsonl"
 
-echo "=== [2/3] B300 Calibrated Lite CPT (constant 8e-6, MBS=1, GBS=4, 8192 len, DRY_RUN=$DRY_RUN) ==="
-launch_args=(lite --model "$MODEL" --dataset "$LITE_DATASET" --output-dir "$CPT_OUT_DIR")
-if [[ "$DRY_RUN" == "1" ]]; then
-  launch_args+=(--dry-run)
+echo "=== [2/3] B300 Calibrated Lite CPT (MODEL_FAMILY=$MODEL_FAMILY, DRY_RUN=$DRY_RUN) ==="
+if [[ "$MODEL_FAMILY" == "qwen38_flash_next" ]]; then
+  FN_MODEL="$FLASH_NEXT_MODEL"
+  if [[ "$MODEL" != *Qwen3.5-27B* && -n "$MODEL" ]]; then
+    FN_MODEL="$MODEL"
+  fi
+  fn_cpt_args=(lite_cpt --model "$FN_MODEL" --dataset "$LITE_DATASET" --output-dir "$CPT_OUT_DIR" --storage-tier "${STORAGE_TIER:-share1}")
+  [[ "$SMOKE" == "1" ]] && fn_cpt_args+=(--smoke)
+  DRY_RUN="$DRY_RUN" bash "$TRAINING_DIR/flash_next/run_flash_next_b300.sh" "${fn_cpt_args[@]}"
 else
-  launch_args+=(--launch)
+  launch_args=(lite --model "$MODEL" --dataset "$LITE_DATASET" --output-dir "$CPT_OUT_DIR")
+  if [[ "$DRY_RUN" == "1" ]]; then
+    launch_args+=(--dry-run)
+  else
+    launch_args+=(--launch)
+  fi
+  [[ "$SMOKE" == "1" ]] && launch_args+=(--smoke)
+  bash "$CPT27B_DIR/run_cpt_27b_b300.sh" "${launch_args[@]}"
 fi
-bash "$CPT27B_DIR/run_cpt_27b_b300.sh" "${launch_args[@]}"
 
 echo "=== [3/3] Dual-Arm External OOD SFT Comparison (Arm A: CPT+OOD vs Arm B: Base+OOD, DRY_RUN=$DRY_RUN) ==="
+if [[ "$MODEL_FAMILY" == "qwen38_flash_next" ]]; then
+  export_cmd=(
+    swift export
+    --model "$FN_MODEL"
+    --adapters "$CPT_OUT_DIR/latest"
+    --merge_lora true
+    --output_dir "$CPT_HF_DIR"
+  )
+  arm_a_sft_args=(lite_sft --model "$CPT_HF_DIR" --dataset "$OOD_SFT_DATASET" --output-dir "$ARM_A_OUT" --storage-tier "${STORAGE_TIER:-share1}")
+  arm_b_sft_args=(lite_sft --model "$FN_MODEL" --dataset "$OOD_SFT_DATASET" --output-dir "$ARM_B_OUT" --storage-tier "${STORAGE_TIER:-share1}")
+  [[ "$SMOKE" == "1" ]] && arm_a_sft_args+=(--smoke) && arm_b_sft_args+=(--smoke)
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '%q ' "${export_cmd[@]}"; printf '\n'
+    DRY_RUN=1 bash "$TRAINING_DIR/flash_next/run_flash_next_b300.sh" "${arm_a_sft_args[@]}"
+    DRY_RUN=1 bash "$TRAINING_DIR/flash_next/run_flash_next_b300.sh" "${arm_b_sft_args[@]}"
+    echo "=== Dual-Mode Retention Gate: compare Arm A vs Arm B under BOTH enable_thinking=true AND enable_thinking=false ==="
+    exit 0
+  fi
+  "${export_cmd[@]}"
+  DRY_RUN=0 bash "$TRAINING_DIR/flash_next/run_flash_next_b300.sh" "${arm_a_sft_args[@]}"
+  DRY_RUN=0 bash "$TRAINING_DIR/flash_next/run_flash_next_b300.sh" "${arm_b_sft_args[@]}"
+  exit 0
+fi
+
 export_cmd=(
   swift export
   --mcore_model "$CPT_OUT_DIR/latest"
@@ -111,6 +149,13 @@ export_cmd=(
   --torch_dtype bfloat16
   --output_dir "$CPT_HF_DIR"
 )
+
+sft_epoch_flags=()
+if [[ "$SMOKE" != "1" ]]; then
+  sft_epoch_flags=(--num_train_epochs "${SFT_EPOCHS:-1}")
+else
+  sft_epoch_flags=(--max_steps "${SMOKE_STEPS:-20}")
+fi
 
 arm_a_cmd=(
   megatron sft
@@ -126,6 +171,9 @@ arm_a_cmd=(
   --global_batch_size "${SFT_GBS:-32}"
   --max_length "${SFT_MAX_LENGTH:-8192}"
   --lr "${SFT_LR:-5e-6}"
+  --save_total_limit "${SFT_SAVE_TOTAL_LIMIT:-6}"
+  --enable_channel_loss true
+  "${sft_epoch_flags[@]}"
   --output_dir "$ARM_A_OUT"
 )
 
@@ -143,6 +191,9 @@ arm_b_cmd=(
   --global_batch_size "${SFT_GBS:-32}"
   --max_length "${SFT_MAX_LENGTH:-8192}"
   --lr "${SFT_LR:-5e-6}"
+  --save_total_limit "${SFT_SAVE_TOTAL_LIMIT:-6}"
+  --enable_channel_loss true
+  "${sft_epoch_flags[@]}"
   --output_dir "$ARM_B_OUT"
 )
 

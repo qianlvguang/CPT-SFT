@@ -87,6 +87,10 @@ enh_cmd=(
 )
 [[ -n ${COT_PASSED:-} ]] && enh_cmd+=(--cot-passed "$COT_PASSED")
 [[ -n ${COT_REJECTED:-} ]] && enh_cmd+=(--cot-rejected "$COT_REJECTED")
+if [[ -n ${EXCLUDE_OOD_RUNS:-} ]]; then
+  read -r -a ood_runs_arr <<< "$EXCLUDE_OOD_RUNS"
+  enh_cmd+=(--exclude-ood-runs "${ood_runs_arr[@]}")
+fi
 [[ -n ${V2_PACKED_DOCS:-} ]] && enh_cmd+=(--v2-packed-docs "$V2_PACKED_DOCS")
 [[ -n ${CANARY_METRICS:-} ]] && enh_cmd+=(--canary-metrics "$CANARY_METRICS")
 "${enh_cmd[@]}" >/dev/null
@@ -109,6 +113,8 @@ miner_cmd=(
 if [[ -n "$PREV_LEDGER" ]]; then
   miner_cmd+=(--prev-ledger "$PREV_LEDGER")
 fi
+[[ -n ${TEMPLATE_QUARANTINE:-} ]] && miner_cmd+=(--template-quarantine "$TEMPLATE_QUARANTINE")
+[[ -n ${TEMPLATE_FAMILY_MAP:-} ]] && miner_cmd+=(--template-family-map "$TEMPLATE_FAMILY_MAP")
 if [[ "$DEMO" == "1" || ( -z ${ERROR_LOGS:-} && "$DRY_RUN" == "1" ) ]]; then
   miner_cmd+=(--demo --total-cpt-rows 20)
 else

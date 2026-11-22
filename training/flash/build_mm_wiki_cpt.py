@@ -38,6 +38,11 @@ CANONICAL_CHANNELS: tuple[str, ...] = (
     "ch_direct_anti_collapse",
     "wiki_rag_qa_cot",
     "wiki_rag_qa_direct",
+    # v3.0 audit-template, derivative pair, patent anatomy, and v6/v7 edit channels:
+    "ch_v2_derivative_pair",
+    "ch_v6_edit_cf_pair",
+    "ch_design_patent_anatomy",
+    "rule_grounded_audit_sft",
     # Compatible / next-iteration Qwen-Image & stub channels:
     "ch1_wiki_text_stub",
     "ch3_qwen_img_synth",
@@ -73,10 +78,22 @@ BUCKET_BY_CHANNEL: dict[str, str] = {
     "ch_rel_jump": "domain_kb_v2",
     "ch2_std_logo_flag": "domain_kb_v2",
     "ch_ip_grounding": "domain_kb_v2",
+    "ch_v2_derivative_pair": "domain_kb_v2",
+    "ch_design_patent_anatomy": "domain_kb_v2",
+    "ch_v6_edit_cf_pair": "cf_distractor",
+    "rule_grounded_audit_sft": "qa_prose_anti_collapse",
 }
 
 SYNTHETIC_CHANNELS = frozenset(
-    {"ch3_qwen_img_synth", "ch_v2_multi_img_doc", "ch_sports_expanded", "ch_v2_cf_pair", "ch_v1_recycled_neg"}
+    {
+        "ch3_qwen_img_synth",
+        "ch_v2_multi_img_doc",
+        "ch_sports_expanded",
+        "ch_v2_cf_pair",
+        "ch_v1_recycled_neg",
+        "ch_v2_derivative_pair",
+        "ch_v6_edit_cf_pair",
+    }
 )
 
 STAGE1_TOKEN_WEIGHTS: dict[str, float] = {
@@ -364,6 +381,8 @@ def to_midtrain_row(record: dict[str, Any]) -> dict[str, Any]:
         "is_synthetic_image",
         "synthetic_image_count",
         "doc_text_repeat",
+        "template_family_id",
+        "source_run",
     ):
         if opt_key in record:
             row[opt_key] = record[opt_key]
@@ -880,6 +899,7 @@ def _is_qa_prose_row(row: dict[str, Any]) -> bool:
         "ch_qa_knowledge_prose",
         "wiki_rag_qa_cot",
         "wiki_rag_qa_direct",
+        "rule_grounded_audit_sft",
     }
 
 
@@ -892,6 +912,62 @@ def extract_families_from_paths(paths: list[Path]) -> set[str]:
             fam = str(row.get("doc_family_id") or "").strip()
             if fam:
                 families.add(fam)
+    return families
+
+
+def extract_consumed_ids_from_paths(paths: list[Path]) -> set[str]:
+    """Loads already-consumed sample IDs from JSON ledger or JSONL files for incremental dedup."""
+    consumed: set[str] = set()
+    for p in paths:
+        if not p.exists():
+            continue
+        if p.suffix == ".json":
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                consumed.update(str(x).strip() for x in data if str(x).strip())
+            elif isinstance(data, dict):
+                items = (
+                    data.get("consumed_ids")
+                    or data.get("sample_ids")
+                    or data.get("ids")
+                    or []
+                )
+                if isinstance(items, list):
+                    consumed.update(str(x).strip() for x in items if str(x).strip())
+        else:
+            for row in load_jsonl(p):
+                sid = str(row.get("sample_id") or "").strip()
+                if sid:
+                    consumed.add(sid)
+    return consumed
+
+
+def extract_template_families_from_paths(paths: list[Path]) -> set[str]:
+    """Loads held-out template family IDs from exclusion maps (JSON) or eval JSONL files."""
+    families: set[str] = set()
+    for p in paths:
+        if not p.exists():
+            continue
+        if p.suffix == ".json":
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                families.update(str(x).strip() for x in data if str(x).strip())
+            elif isinstance(data, dict):
+                explicit = (
+                    data.get("heldout_families")
+                    or data.get("excluded_template_families")
+                    or data.get("families")
+                )
+                if isinstance(explicit, list):
+                    families.update(str(x).strip() for x in explicit if str(x).strip())
+                else:
+                    families.update(str(k).strip() for k in data.keys() if str(k).strip())
+        else:
+            for row in load_jsonl(p):
+                for key in ("template_family_id", "family_id", "doc_family_id"):
+                    val = str(row.get(key) or "").strip()
+                    if val:
+                        families.add(val)
     return families
 
 
@@ -933,6 +1009,9 @@ def build_midtrain_bundle(
     max_qa_prose_share: float = 0.15,
     allow_raw_chatml_in_cpt: bool = False,
     excluded_eval_families: set[str] | None = None,
+    excluded_runs: tuple[str, ...] | set[str] | None = ("sch_v04", "sch_ood"),
+    consumed_ids: set[str] | None = None,
+    excluded_template_families: set[str] | None = None,
     tokens_per_image: int = 512,
     seed: int = 42,
     allow_custom_channels: bool = False,
@@ -942,11 +1021,32 @@ def build_midtrain_bundle(
         raise ValueError("input records must not be empty")
 
     excluded_set = excluded_eval_families or set()
+    excluded_run_set = {str(r).strip().lower() for r in (excluded_runs or ()) if str(r).strip()}
+    consumed_set = set(consumed_ids or set())
+    excluded_tpl_set = set(excluded_template_families or set())
     sanitized_count = 0
     eval_dropped = 0
+    ood_run_rows_blocked = 0
+    incremental_already_consumed_skipped = 0
     cleaned_records: list[dict[str, Any]] = []
 
     for idx, rec in enumerate(records):
+        source_run = str(rec.get("source_run") or rec.get("run_id") or "").strip().lower()
+        if rec.get("ood_locked") or (source_run and source_run in excluded_run_set):
+            ood_run_rows_blocked += 1
+            continue
+
+        sid_val = str(rec.get("sample_id") or "").strip()
+        if sid_val and sid_val in consumed_set:
+            incremental_already_consumed_skipped += 1
+            continue
+
+        tpl_fam = str(rec.get("template_family_id") or "").strip()
+        fam_val = str(rec.get("doc_family_id") or "").strip()
+        if excluded_tpl_set and (tpl_fam in excluded_tpl_set or fam_val in excluded_tpl_set):
+            eval_dropped += 1
+            continue
+
         errs = validate_midtrain_record(rec, allow_custom_channels=allow_custom_channels)
         if errs:
             sid = rec.get("sample_id", f"index_{idx}")
@@ -955,7 +1055,7 @@ def build_midtrain_bundle(
         item = dict(rec)
         needs_sanitize = (
             len(item.get("messages") or []) > 1
-            or item.get("channel") in {"wiki_rag_qa_cot", "wiki_rag_qa_direct"}
+            or item.get("channel") in {"wiki_rag_qa_cot", "wiki_rag_qa_direct", "rule_grounded_audit_sft"}
             or "<think>" in _record_text_content(item).lower()
         )
         if needs_sanitize and not allow_raw_chatml_in_cpt:
@@ -1140,6 +1240,13 @@ def build_midtrain_bundle(
         {str(r["doc_family_id"]) for r in (train_out + val_out) if _is_qa_prose_row(r)}
         & excluded_set
     )
+    template_family_overlap = len(
+        (
+            {str(r.get("template_family_id") or "").strip() for r in (train_out + val_out) if r.get("template_family_id")}
+            | {str(r.get("doc_family_id") or "").strip() for r in (train_out + val_out) if r.get("doc_family_id")}
+        )
+        & excluded_tpl_set
+    )
     doc_text_repeats = [
         int(r.get("doc_text_repeat", 1))
         for r in train_out
@@ -1155,6 +1262,9 @@ def build_midtrain_bundle(
         "qa_prose_cap_applied": qa_cap_applied,
         "eval_family_dropped": eval_dropped,
         "eval_family_overlap": qa_prose_eval_overlap,
+        "ood_run_rows_blocked": ood_run_rows_blocked,
+        "incremental_already_consumed_skipped": incremental_already_consumed_skipped,
+        "template_family_overlap": template_family_overlap,
         "max_doc_text_repeat": max(doc_text_repeats, default=1),
     }
 
@@ -1233,6 +1343,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-synth-image-share", type=float, default=0.25)
     parser.add_argument("--max-qa-prose-share", type=float, default=0.15)
     parser.add_argument("--exclude-families-from", nargs="*", type=Path, default=[])
+    parser.add_argument(
+        "--exclude-runs",
+        nargs="*",
+        default=["sch_v04", "sch_ood"],
+        help="OOD-locked run IDs strictly blocked from training/midtrain bundles",
+    )
+    parser.add_argument("--consumed-batch-ledger", nargs="*", type=Path, default=[])
+    parser.add_argument("--exclude-template-families-from", nargs="*", type=Path, default=[])
     parser.add_argument("--allow-raw-chatml-in-cpt", action="store_true")
     parser.add_argument("--tokens-per-image", type=int, default=512)
     parser.add_argument("--seed", type=int, default=42)
@@ -1294,6 +1412,8 @@ def main(argv: list[str] | None = None) -> int:
                 ]
             )
         excluded_eval = extract_families_from_paths(args.exclude_families_from)
+        consumed_id_set = extract_consumed_ids_from_paths(args.consumed_batch_ledger)
+        excluded_tpl_set = extract_template_families_from_paths(args.exclude_template_families_from)
         manifest = build_midtrain_bundle(
             records,
             args.output_dir,
@@ -1305,6 +1425,9 @@ def main(argv: list[str] | None = None) -> int:
             max_qa_prose_share=args.max_qa_prose_share,
             allow_raw_chatml_in_cpt=args.allow_raw_chatml_in_cpt,
             excluded_eval_families=excluded_eval,
+            excluded_runs=args.exclude_runs,
+            consumed_ids=consumed_id_set,
+            excluded_template_families=excluded_tpl_set,
             tokens_per_image=args.tokens_per_image,
             seed=args.seed,
             allow_custom_channels=args.allow_custom_channels,

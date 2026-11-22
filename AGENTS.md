@@ -17,8 +17,9 @@ flowchart LR
 
 | 关联项目 | 相对路径 | 互通接口与数据契约 |
 |---|---|---|
-| **`Coding/Datawheel`** | `../Datawheel/` | 1. **训练与生图契约**：Datawheel 导出的 V6 parquet 接入 [`training/flash/refactor_v1_v4_pipeline.py`](training/flash/refactor_v1_v4_pipeline.py)；[`training/flash/build_v2_image_pipeline.py`](training/flash/build_v2_image_pipeline.py) 对齐 `Datawheel/docs/QWEN_IMAGE_2_1_PIPELINE.md` 的 Edit/I2I 与 VLM/OCR 门禁。<br>2. **边查验边造数**：`tools/diagnose_and_refill_v6.py` 输出反哺 Pro 多模态 DPO/KTO 与定向补采。 |
-| **`Coding/OPD`** | `../OPD/` | 1. **Think-ON→OFF 上下文蒸馏与闭源桥接**：[`training/pro/enhance_flash_to_pro.py`](training/pro/enhance_flash_to_pro.py) 导出 `pro_opd_bsd_seeds.jsonl`（`think_on_to_off_context_distill`）与 `pro_dpo_kto_pairs.jsonl`，交由 `../OPD/bsd_api_bridge.py` 与 `../OPD/kl_objectives.py` 对齐无思考低延迟部署表现。<br>2. **深度特化 LoRA 路由**：`../OPD/depth_lora_router.py` 的 `--target_regex` 可直接接入 `training/swift/train_*.sh`。 |
+| **`Coding/Datawheel`** | `../Datawheel/` | 1. **训练与生图契约（严格只读）**：Datawheel 导出的 V6 parquet 接入 [`training/flash/build_v6_edit_pairs.py`](training/flash/build_v6_edit_pairs.py) 与 [`training/flash/refactor_v1_v4_pipeline.py`](training/flash/refactor_v1_v4_pipeline.py)；[`training/flash/build_v2_image_pipeline.py`](training/flash/build_v2_image_pipeline.py) 对齐 `Datawheel/docs/QWEN_IMAGE_2_1_PIPELINE.md` 的 Edit/I2I 与 VLM/OCR 门禁。<br>2. **标准图资产只读对齐**：[`training/pipeline/asset_aligner.py`](training/pipeline/asset_aligner.py) 经显式 CLI 路径只读消费 `Datawheel/assets/manifests/`（零写入、零软链、零 Python `sys.path` 导入），输出统一标准图汇总与基准评测摘要。 |
+| **`Coding/Assert`** | `../Assert/` | 1. **标准参考图三口径只读评测**：[`training/pipeline/asset_aligner.py`](training/pipeline/asset_aligner.py) 通过显式 `--assert-manifest-dir` 只读对齐 `Assert/manifests/`（`assets`、`links`、`approved_refs`、`sports_crests`、`sch96`），联合 `Datawheel` 统计去重资产、严控零合成入标并输出 `cross_repo_rescue_candidates.jsonl` 补盲清单，**严禁向 `Coding/Assert` 写入或创建跨仓导入**。 |
+| **`Coding/OPD`** | `../OPD/` | 1. **Think-ON→OFF 上下文蒸馏与闭源桥接（Pro 后续线）**：[`training/pro/enhance_flash_to_pro.py`](training/pro/enhance_flash_to_pro.py) 导出 `pro_opd_bsd_seeds.jsonl`（`think_on_to_off_context_distill`）与 `pro_dpo_kto_pairs.jsonl`，交由 `../OPD/bsd_api_bridge.py` 与 `../OPD/kl_objectives.py` 对齐无思考低延迟部署表现（现役 Lite/Flash 阶段默认 `deferred_to_pro_line`）。<br>2. **深度特化 LoRA 路由**：`../OPD/depth_lora_router.py` 的 `--target_regex` 可直接接入 `training/swift/train_*.sh`。 |
 
 ---
 
@@ -26,12 +27,13 @@ flowchart LR
 
 | 目录 | 职责 | 关键入口 |
 |---|---|---|
-| `training/lib/` & `training/cpt_27b/` | **B300 校准发射底盘**：全局 `MAX_LENGTH=8192`、`TP=4`、`--gradient_accumulation_fusion false`（APEX 修复）、TE `sm_103` 预检；支持 `lite` (`MBS=1/GBS=4`)、`flash` (`WSD linear, MBS=2/GBS=16`)、`pro` (`6e-6`)、`pro_inc` (`cosine 5e-6`) 与兼容 `stage1`/`stage2` | [`training/lib/hw_b300.sh`](training/lib/hw_b300.sh)、[`training/cpt_27b/run_cpt_27b_b300.sh`](training/cpt_27b/run_cpt_27b_b300.sh)、[`training/cpt_27b/train_cpt_qwen3_5_27b_megatron.sh`](training/cpt_27b/train_cpt_qwen3_5_27b_megatron.sh) |
-| `training/lite/` | **Phase A（Lite 按比例切片对照）**：默认从 Flash 四桶 Mid-Training 池整家族按 `15%` 切片（`val0`）避免 7-step 崩溃；保留 `LITE_MODE=sch_legacy` 兼容 | [`training/lite/slice_flash_to_lite.py`](training/lite/slice_flash_to_lite.py)、[`training/lite/build_cpt_from_sch.py`](training/lite/build_cpt_from_sch.py)、[`training/lite/run_lite_pipeline.sh`](training/lite/run_lite_pipeline.sh) |
-| `training/flash/` | **Phase B（Flash 3 步骨干）**：CoT v0.4 知识内化 + `Clean Direct Twins` + `qa_midtrain_prose`；ImageGen v2 按域分区多图打包；单阶段 30/35/15/20 WSD Mid-Training（`synth<=25%`, `qa_prose<=15%`, zero raw ChatML/<think> in pt）；单轮双模 SFT | [`training/flash/gen_cot_from_qa.py`](training/flash/gen_cot_from_qa.py)、[`training/flash/build_v2_image_pipeline.py`](training/flash/build_v2_image_pipeline.py)、[`training/flash/build_mm_wiki_cpt.py`](training/flash/build_mm_wiki_cpt.py)、[`training/flash/refactor_v1_v4_pipeline.py`](training/flash/refactor_v1_v4_pipeline.py)、[`training/flash/run_flash_pipeline.sh`](training/flash/run_flash_pipeline.sh) |
-| `training/pro/` | **Phase C（Pro 同源程序增强 + 多轮演化）**：复用 Flash 原始池执行 4 项程序增强（密度筛选、跨模态对齐、双模 Canary + WiSE-FT `0.8*CPT+0.2*Base`、学生 DPO/KTO + OPD Think-OFF 蒸馏）+ 多轮单调账本 `iteration_ledger.json`（`sft_overlap=0`） | [`training/pro/enhance_flash_to_pro.py`](training/pro/enhance_flash_to_pro.py)、[`training/pro/error_cluster_miner.py`](training/pro/error_cluster_miner.py)、[`training/pro/run_pro_pipeline.sh`](training/pro/run_pro_pipeline.sh) |
-| `training/swift/` & `archive/` | 单卡 / Flash-Next 独立 SFT 入口；H200 / QSA 历史归档 | [`archive/README.md`](archive/README.md) |
-| `docs/training_plans/` & `tools/` & `tests/` | 分层方案文档、工作流图渲染器与标准库全量测试 | [`docs/training_plans/README.md`](docs/training_plans/README.md) |
+| `training/pipeline/` | **v3.0 模块化流式管线核心**：实盘台账归类 (`schemas.py`)、分批/分片/断点执行 (`batch_runner.py`)、跨批次合并 (`canonical_store.py` 锁 `sch_v04` 丢 `trial100`)、`Assert×Datawheel` 只读对齐 (`asset_aligner.py`)、`27B→Flash-Next` 就绪评估 (`model_profiles.py`) 与全局协调 (`orchestrator.py`) | [`training/pipeline/orchestrator.py`](training/pipeline/orchestrator.py)、[`training/pipeline/canonical_store.py`](training/pipeline/canonical_store.py)、[`training/pipeline/asset_aligner.py`](training/pipeline/asset_aligner.py) |
+| `training/lib/`, `training/cpt_27b/` & `training/flash_next/` | **B300 校准与双模型发射底盘**：算卡数 & 盘量检查 + `storage-tier <notebook\|share1>`；27B (`TP4/MBS2/GBS16/8192`) 与 `Qwen3.8-Flash-Next` (`PLE_CPU_OFFLOAD=1, TP2/EP4/PP2, LoRA-only, share-1`)；MTP 幂等嫁接工具 `tools/graft_mtp_weights.py` | [`training/lib/hw_b300.sh`](training/lib/hw_b300.sh)、[`training/cpt_27b/run_cpt_27b_b300.sh`](training/cpt_27b/run_cpt_27b_b300.sh)、[`training/flash_next/run_flash_next_b300.sh`](training/flash_next/run_flash_next_b300.sh)、[`tools/graft_mtp_weights.py`](tools/graft_mtp_weights.py) |
+| `training/lite/` | **Phase A（Lite 按比例切片对照）**：默认从 Flash 四桶 Mid-Training 池整家族按 `15%` 切片（`val0`）避免 7-step 崩溃；支持 `MODEL_FAMILY=qwen35_27b\|qwen38_flash_next` | [`training/lite/slice_flash_to_lite.py`](training/lite/slice_flash_to_lite.py)、[`training/lite/run_lite_pipeline.sh`](training/lite/run_lite_pipeline.sh) |
+| `training/flash/` | **Phase B（Flash 现役主力）**：461 审核模板卫生与 `rule_grounded_audit_sft` 三元组 (`template_rule_registry.py`)、CoT v0.5/v0.4 知识内化 (`gen_cot_from_qa.py`)、生图 v2+T1 三路 (`build_v2_image_pipeline.py`)、V6→v11 线 B (`build_v6_edit_pairs.py`)、单阶段 Mid-Training (`build_mm_wiki_cpt.py`) 与统一 SFT (`refactor_v1_v4_pipeline.py`) | [`training/flash/template_rule_registry.py`](training/flash/template_rule_registry.py)、[`training/flash/build_v6_edit_pairs.py`](training/flash/build_v6_edit_pairs.py)、[`training/flash/build_mm_wiki_cpt.py`](training/flash/build_mm_wiki_cpt.py)、[`training/flash/run_flash_pipeline.sh`](training/flash/run_flash_pipeline.sh) |
+| `training/pro/` | **Phase C（DPO/OPD 收口于此，后续增强与多轮演化）**：`aggregate_dpo_rejected_runs` + 4 项程序增强 + 错例挖掘（含 `--template-quarantine` 脏模版固定权重优先处方与多轮 `iteration_ledger.json`） | [`training/pro/enhance_flash_to_pro.py`](training/pro/enhance_flash_to_pro.py)、[`training/pro/error_cluster_miner.py`](training/pro/error_cluster_miner.py)、[`training/pro/run_pro_pipeline.sh`](training/pro/run_pro_pipeline.sh) |
+| `training/swift/` & `archive/` | 单卡 / Flash-Next 独立参考 SFT 入口；H200 / QSA 历史归档 | [`archive/README.md`](archive/README.md) |
+| `docs/training_plans/` & `tools/` & `tests/` | 分层方案文档（含 `v3_audit_template_pipeline_plan.md`）、工作流图渲染器与全量单元测试 | [`docs/training_plans/v3_audit_template_pipeline_plan.md`](docs/training_plans/v3_audit_template_pipeline_plan.md) |
 
 ---
 
@@ -51,13 +53,11 @@ flowchart LR
 ## 4. 提交前必跑验证命令
 
 ```bash
-python3 -m py_compile training/lite/*.py training/flash/*.py training/pro/*.py training/pro/montessori/*.py tests/*.py tools/*.py
-python3 tests/test_lite_flash_pro_architecture.py -v
-python3 tests/test_b300_mm_cpt_pipeline.py -v
-python3 tests/test_unified_v1_v4_pipeline.py -v
-python3 tests/test_montessori_pipeline.py -v
-python3 tests/test_recommended_pipeline.py -v
+python3 -m py_compile training/pipeline/*.py training/lite/*.py training/flash/*.py training/pro/*.py training/pro/montessori/*.py tests/*.py tools/*.py
+python3 -m unittest discover -s tests -p "test_*.py" -v
+python3 training/pipeline/orchestrator.py --demo --target-model both --output-dir /tmp/cpt_sft_v3_orch_check
 bash training/cpt_27b/run_cpt_27b_b300.sh flash --model /data/autovision-cfs/autovision-notebook/algo4/models/Qwen3.5-27B
+DRY_RUN=1 bash training/flash_next/run_flash_next_b300.sh flash_cpt --model /tmp/mock_fn --dataset /tmp/d.jsonl --output-dir /tmp/o
 WORK_DIR=/tmp/cpt_sft_lite_check DEMO=1 DRY_RUN=1 bash training/lite/run_lite_pipeline.sh
 WORK_DIR=/tmp/cpt_sft_flash_check DEMO=1 DRY_RUN=1 bash training/flash/run_flash_pipeline.sh
 WORK_DIR=/tmp/cpt_sft_pro_check DEMO=1 DRY_RUN=1 bash training/pro/run_pro_pipeline.sh

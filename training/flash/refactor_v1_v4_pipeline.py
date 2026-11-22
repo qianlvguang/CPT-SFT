@@ -44,6 +44,7 @@ DEFAULT_SFT_TOKEN_WEIGHTS: dict[str, float] = {
     "wiki_rag_qa": 0.20,
     "wiki_rag_qa_cot": 0.16,
     "wiki_rag_qa_direct": 0.04,
+    "rule_grounded_audit_sft": 0.10,
 }
 
 VALID_SFT_ARMS = ("unified", "ood_only", "ood_plus_qa_direct", "ood_plus_qa_cot")
@@ -308,7 +309,17 @@ def _normalize_sft_record(record: dict[str, Any], default_channel: str) -> dict[
     images = record.get("images") or []
     if images:
         out["images"] = list(images)
-    for key in ("sample_id", "cate_id", "variant", "pool", "enable_thinking", "example_only"):
+    for key in (
+        "sample_id",
+        "cate_id",
+        "variant",
+        "pool",
+        "enable_thinking",
+        "example_only",
+        "template_family_id",
+        "rule_triplet_role",
+        "source_run",
+    ):
         if key in record:
             out[key] = record[key]
     return out
@@ -341,17 +352,22 @@ def _prepare_qa_for_sft_arm(
         out: list[dict[str, Any]] = []
         for r in new_qa_records:
             rec = _normalize_sft_record(r, default_channel="wiki_rag_qa_direct")
-            rec["channel"] = "wiki_rag_qa_direct"
+            if rec["channel"] != "rule_grounded_audit_sft":
+                rec["channel"] = "wiki_rag_qa_direct"
             rec["enable_thinking"] = False
             rec["messages"] = _strip_think_block(rec["messages"])
             out.append(rec)
         return out
 
-    # sft_arm == "ood_plus_qa_cot" (8:2 CoT:Direct mixture by default)
+    # sft_arm == "ood_plus_qa_cot" (8:2 CoT:Direct mixture by default; preserve rule_grounded_audit_sft)
+    rule_rows: list[dict[str, Any]] = []
     cot_rows: list[dict[str, Any]] = []
     direct_rows: list[dict[str, Any]] = []
     for r in new_qa_records:
         rec = _normalize_sft_record(r, default_channel="wiki_rag_qa_cot")
+        if rec["channel"] == "rule_grounded_audit_sft":
+            rule_rows.append(rec)
+            continue
         has_think = any(
             m.get("role") == "assistant" and "<think>" in str(m.get("content", ""))
             for m in rec["messages"]
@@ -373,7 +389,77 @@ def _prepare_qa_for_sft_arm(
         if len(direct_rows) > desired_direct:
             rng.shuffle(direct_rows)
             direct_rows = direct_rows[:desired_direct]
-    return cot_rows + direct_rows
+    return rule_rows + cot_rows + direct_rows
+
+
+def _stratified_cap_sft_mixed(
+    records: list[dict[str, Any]],
+    *,
+    budget: int | None,
+    seed: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Applies stratified cap to large text QA / `sft_mixed` pools so text QA doesn't swamp visual channels."""
+    if budget is None or budget <= 0 or not records:
+        return list(records), {
+            "sft_mixed_cap_applied": False,
+            "sft_mixed_before_cap": len(records),
+            "sft_mixed_after_cap": len(records),
+        }
+
+    def _is_explicit_sft_mixed(rec: dict[str, Any]) -> bool:
+        return (
+            str(rec.get("source_run") or "").strip().lower() in {"remaining_v04", "sft_mixed"}
+            or str(rec.get("channel") or "").strip() == "sft_mixed"
+            or str(rec.get("source") or "").strip().lower() == "sft_mixed"
+        )
+
+    has_explicit = any(_is_explicit_sft_mixed(r) for r in records)
+    targeted: list[dict[str, Any]] = []
+    untouched: list[dict[str, Any]] = []
+    for rec in records:
+        is_target = (
+            _is_explicit_sft_mixed(rec)
+            if has_explicit
+            else (
+                not (rec.get("images") or [])
+                and str(rec.get("channel") or "") != "rule_grounded_audit_sft"
+            )
+        )
+        if is_target:
+            targeted.append(rec)
+        else:
+            untouched.append(rec)
+
+    before_cnt = len(targeted)
+    if before_cnt <= budget:
+        return list(records), {
+            "sft_mixed_cap_applied": False,
+            "sft_mixed_before_cap": before_cnt,
+            "sft_mixed_after_cap": before_cnt,
+        }
+
+    rng = random.Random(seed)
+    buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for rec in targeted:
+        key = (str(rec.get("cate_id") or "general"), str(rec.get("task_type") or "fact"))
+        buckets[key].append(rec)
+    for bucket_rows in buckets.values():
+        rng.shuffle(bucket_rows)
+
+    picked: list[dict[str, Any]] = []
+    keys = sorted(buckets.keys())
+    idx = 0
+    while len(picked) < budget and any(buckets.values()):
+        key = keys[idx % len(keys)]
+        if buckets[key]:
+            picked.append(buckets[key].pop(0))
+        idx += 1
+
+    return untouched + picked, {
+        "sft_mixed_cap_applied": True,
+        "sft_mixed_before_cap": before_cnt,
+        "sft_mixed_after_cap": len(picked),
+    }
 
 
 def build_unified_sft_bundle(
@@ -385,9 +471,11 @@ def build_unified_sft_bundle(
     sft_arm: str = "unified",
     cot_direct_ratio: float = 0.8,
     val_ratio: float = 0.02,
+    excluded_template_families: set[str] | None = None,
+    sft_mixed_budget: int | None = None,
     seed: int = 42,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    """Merges V1-V4 and new Wiki/RAG/CoT QA into token-balanced train/val SFT sets."""
+    """Merges V1-V4 and new Wiki/RAG/CoT/Rule QA into token-balanced train/val SFT sets."""
     weights = dict(sft_token_weights or DEFAULT_SFT_TOKEN_WEIGHTS)
     if sft_arm == "ood_plus_qa_cot":
         qa_total_w = weights.get("wiki_rag_qa", 0.20)
@@ -396,14 +484,44 @@ def build_unified_sft_bundle(
     elif sft_arm == "ood_plus_qa_direct":
         weights["wiki_rag_qa_direct"] = weights.get("wiki_rag_qa", 0.20)
 
+    excl_tpl = set(excluded_template_families or set())
+    tpl_excluded_count = 0
+
+    def _is_tpl_excluded(rec: dict[str, Any]) -> bool:
+        if not excl_tpl:
+            return False
+        tf = str(rec.get("template_family_id") or "").strip()
+        df = str(rec.get("doc_family_id") or "").strip()
+        return (tf in excl_tpl) or (df in excl_tpl)
+
+    filtered_v1_v4: list[dict[str, Any]] = []
+    for rec in v1_v4_records:
+        if _is_tpl_excluded(rec):
+            tpl_excluded_count += 1
+            continue
+        filtered_v1_v4.append(rec)
+
+    filtered_qa: list[dict[str, Any]] = []
+    for rec in new_qa_records:
+        if _is_tpl_excluded(rec):
+            tpl_excluded_count += 1
+            continue
+        filtered_qa.append(rec)
+
+    capped_qa, sft_mixed_stats = _stratified_cap_sft_mixed(
+        filtered_qa,
+        budget=sft_mixed_budget,
+        seed=seed,
+    )
+
     qa_prepared = _prepare_qa_for_sft_arm(
-        new_qa_records,
+        capped_qa,
         sft_arm=sft_arm,
         cot_direct_ratio=cot_direct_ratio,
         seed=seed,
     )
     normalized: list[dict[str, Any]] = [
-        _normalize_sft_record(r, default_channel=f"V{r['variant']}") for r in v1_v4_records
+        _normalize_sft_record(r, default_channel=f"V{r['variant']}") for r in filtered_v1_v4
     ] + qa_prepared
 
     # Never carve validation rows from V5 rule replay (mirrors legacy S2/S3 invariant).
@@ -462,11 +580,21 @@ def build_unified_sft_bundle(
         tok_totals[ch] += estimate_assistant_supervised_tokens(r)
     grand_toks = sum(tok_totals.values()) or 1
 
+    template_family_overlap = len(
+        (
+            {str(r.get("template_family_id") or "").strip() for r in (train_out + val_rows) if r.get("template_family_id")}
+            | {str(r.get("doc_family_id") or "").strip() for r in (train_out + val_rows) if r.get("doc_family_id")}
+        )
+        & excl_tpl
+    )
     summary = {
         "sft_arm": sft_arm,
         "train_rows": len(train_out),
         "val_rows": len(val_rows),
         "doc_family_overlap": len(val_fam_set & train_fam_set),
+        "template_families_excluded_count": tpl_excluded_count,
+        "template_family_overlap": template_family_overlap,
+        **sft_mixed_stats,
         "channels": {
             ch: {
                 "rows": row_totals[ch],
@@ -521,10 +649,12 @@ def run_refactor_pipeline(
     new_qa_paths: list[Path] | None = None,
     rag_evidence_map_path: Path | None = None,
     cate_map_path: Path | None = None,
+    template_exclusion_map_path: Path | None = None,
     include_final_in_cpt: bool = False,
     include_v2_in_cpt: bool = False,
     dedup_same_pool: bool = False,
     sft_target_rows: int | None = None,
+    sft_mixed_budget: int | None = None,
     sft_arm: str = "unified",
     cot_direct_ratio: float = 0.8,
     val_ratio: float = 0.02,
@@ -559,6 +689,11 @@ def run_refactor_pipeline(
         include_v2_in_cpt=include_v2_in_cpt,
         rag_evidence_map=rag_evidence_map,
     )
+    excluded_tpl_families = (
+        cpt_builder.extract_template_families_from_paths([template_exclusion_map_path])
+        if template_exclusion_map_path is not None
+        else set()
+    )
     sft_train, sft_val, sft_summary = build_unified_sft_bundle(
         cleaned,
         new_qa_records,
@@ -566,6 +701,8 @@ def run_refactor_pipeline(
         sft_arm=sft_arm,
         cot_direct_ratio=cot_direct_ratio,
         val_ratio=val_ratio,
+        excluded_template_families=excluded_tpl_families,
+        sft_mixed_budget=sft_mixed_budget,
         seed=seed,
     )
     edit_seeds = extract_qwen_image_edit_seeds(cleaned, cate_map=cate_map)
@@ -621,12 +758,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--new-qa-inputs", nargs="*", type=Path, default=[])
     parser.add_argument("--rag-evidence-map", type=Path, default=None)
     parser.add_argument("--cate-map", type=Path, default=None)
+    parser.add_argument(
+        "--template-exclusion-map",
+        type=Path,
+        default=None,
+        help="Optional held-out template family exclusion map (JSON/JSONL) to prevent eval leakage",
+    )
     parser.add_argument("--demo", action="store_true")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--include-final-in-cpt", action="store_true")
     parser.add_argument("--include-v2-in-cpt", action="store_true")
     parser.add_argument("--dedup-same-pool", action="store_true")
     parser.add_argument("--sft-target-rows", type=int, default=None)
+    parser.add_argument(
+        "--sft-mixed-budget",
+        type=int,
+        default=None,
+        help="Optional stratified cap on remaining_v04 / sft_mixed text QA rows so text QA does not swamp visual channels",
+    )
     parser.add_argument(
         "--sft-arm",
         choices=list(VALID_SFT_ARMS),
@@ -666,10 +815,12 @@ def main(argv: list[str] | None = None) -> int:
         new_qa_paths=new_qa_inputs,
         rag_evidence_map_path=args.rag_evidence_map,
         cate_map_path=args.cate_map,
+        template_exclusion_map_path=args.template_exclusion_map,
         include_final_in_cpt=args.include_final_in_cpt,
         include_v2_in_cpt=args.include_v2_in_cpt,
         dedup_same_pool=args.dedup_same_pool,
         sft_target_rows=sft_target_rows,
+        sft_mixed_budget=args.sft_mixed_budget,
         sft_arm=args.sft_arm,
         cot_direct_ratio=args.cot_direct_ratio,
         val_ratio=val_ratio,

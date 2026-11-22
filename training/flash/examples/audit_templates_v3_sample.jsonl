@@ -1,0 +1,20 @@
+{"id": 1, "title": "NyeTestParam", "chars": 50, "rel": [], "body_head": "## 模板原文\n\n> 你是商品图片识别专家\n> 请判断以下规则：若（规则1=是），则最终判断结果为是。\n> 规则1:\n> TEST-DO-NOT-BUY-SAMPLE\n> 固定返回**true**"}
+{"id": 2, "title": "test111", "chars": 64, "rel": [], "body_head": "## 模板原文\n\n> 你现在是一个IP鉴定专家。请仔细分析图片是否存在知名品牌和IP的相关内容。"}
+{"id": 3, "title": "crawlplatform_anti_risk", "chars": 881, "rel": [], "body_head": "## 模板原文\n\n> 你是一个专业的网页反爬虫检测专家。爬虫系统会提供给你一次页面访问的浏览器截图证据，判断该页面是否命中了目标网站的反爬机制。"}
+{"id": 4, "title": "Invoices", "chars": 402, "rel": [], "body_head": "## 模板原文\n\n> 你是一位电商平台合规与风险控制专家，专门负责进货凭证（Invoices/Receipts）的真实性核验，请分析上传图片中的购货方与物流信息。"}
+{"id": 5, "title": "tro_warning_case_process_dome", "chars": 516, "rel": [], "body_head": "## 模板原文\n\n> 作为知识产权诉讼专家，根据输入的TRO案件记录识别关键法律程序节点（案件立案、申请TRO、正式判决）。"}
+{"id": 6, "title": "ip_brand_alliance_auditor", "chars": 930, "rel": [], "body_head": "## 模板原文\n\n> 你是品牌关联关系合规裁决专家，核心任务是审核主控制品牌与待核查品牌之间是否存在母子品牌或联名关联关系。"}
+{"id": 7, "title": "IP_marvel_paste_bug", "chars": 161, "rel": [], "body_head": "## 模板原文\n\n> 请仔细观察图片，分析其中是否包含迪士尼元素的信息。请先回答判断的过程，再给出最终的结果。请以json形式给出答案，例如：{\"reason\": \"xxx\", \"res\": true}"}
+{"id": 8, "title": "ip_allblakcs_paste_bug", "chars": 653, "rel": [], "body_head": "## 模板原文\n\n> 是新西兰国家橄榄球队方面的治理专家\n> 请判断以下规则：若规则为是，则最终结果为是，例如: {\"res\": true, \"reason\": \"是否出现比利时足协相关元素\"}"}
+{"id": 9, "title": "IP_SAMPLE_BRAND_V1", "chars": 310, "rel": ["SampleBrand"], "body_head": "**同一对象的 3 个版本**：IP_SAMPLE_BRAND_V1、IP_SAMPLE_BRAND_V2、sample_brand_background\n\n## IP_SAMPLE_BRAND_V1\n\n> 请结合商品主体判断是否存在SampleBrand图形标识；若仅出现在背景或展示架宿主中请输出false。请以jason形式给出答案，例如：(\"res\": ture, \"reason\": \"xxx\")。"}
+{"id": 10, "title": "IP_SAMPLE_BRAND_V2", "chars": 280, "rel": ["SampleBrand"], "body_head": "## 模板原文\n\n> 请结合商品主体和标题#GOODS_TEXT_INFO#判断：如果只有商品文本信息出现SampleBrand而商品图片未出现，请判断为false。"}
+{"id": 11, "title": "sample_brand_background", "chars": 240, "rel": ["SampleBrand"], "body_head": "## 模板原文\n\n> 判断商品主体上是否存在SampleBrand标识，排除透明保护壳透出手机本机标志与模特身上佩戴物。"}
+{"id": 12, "title": "IP_COMMON_WORD_H", "chars": 220, "rel": ["HeritageMaison"], "body_head": "## 模板原文\n\n> 请仔细观察图片：\n> 1. 商品上是否出现了单独的大写字母H，且属于包袋/皮带/首饰类目\n> 2. 除了单独的字母H外是否还出现其他字母（排除26 letters通用字母吊坠或单词内字母）。"}
+{"id": 13, "title": "IP_AUTO_PARTS_COMPAT", "chars": 470, "rel": ["AutoMotor"], "body_head": "## 模板原文\n\n> 请识别汽车配件上是否存在实物侵权。注意区分功能性适配关键词（for/suitable for/fits），汽车脚垫、座套与后备箱垫属于适配说明豁免，但若实物商标存在主观涂抹或打码规避行为则判定为true。"}
+{"id": 14, "title": "IP_LUX_TRADE_DRESS", "chars": 520, "rel": ["AtelierB"], "body_head": "## 模板原文\n\n> 忽略品牌Logo，仅依据外观结构与视觉装潢（Trade Dress）判断：1. 椅腿呈连续C字形悬臂框架；或 2. 包袋同时具备不对称盖体、马蹄锁扣与斜向双轨工程缝线。"}
+{"id": 15, "title": "IP_ANIME_TWO_STEP", "chars": 950, "rel": ["AnimeHeroX"], "body_head": "## 模板原文\n\n> 采用两步走策略判断动漫IP与二创：第一步全局风格检测；第二步核心角色档案匹配（银白短发、纯黑眼罩、深蓝立领）。可识别的Q版二创与同人绘制同样输出true。"}
+{"id": 16, "title": "IP_COLLEGIATE_SPORTS", "chars": 410, "rel": ["StateUnivBulldogs"], "body_head": "## 模板原文\n\n> 美国高校运动队与职业体育联盟IP治理：若出现指定大学校徽、吉祥物或NBA/MLB/NHL球队历史与现役队徽，则判定为true。"}
+{"id": 17, "title": "IP_REVERSE_ELIM_BOOL", "chars": 620, "rel": ["NordicBoot"], "body_head": "## 模板原文\n\n> 采用反向剔除机制快速免审：若（（规则1=是）且（规则2=否））或（规则3=是），则判定为res: true；不满足关键结构特征直接输出res: false。"}
+{"id": 18, "title": "IP_MULTI_IMG_CAROUSEL", "chars": 683, "rel": ["FootwearCharm"], "body_head": "## 模板原文\n\n> 商品主图:第1到第1张图片；商品轮播图:第2到第11张图片；商品sku图:第12到第14张图片。请优先检查主图并综合全套多图及TRO开放风险扫描判断。"}
+{"id": 19, "title": "IP_FUZZY_OCR_TITLE_LEAK", "chars": 340, "rel": ["StreetBrandZ"], "body_head": "## 模板原文\n\n> 请结合商品标题（1pc Classic Retro Graphic Cotton T-Shirt Casual Streetwear Top）判断：1. 单词音节拼写近似（如balen变体）或字母被局部遮挡、裁剪、断裂、倒写，只要OCR或视觉仍可识别即判treue。"}
+{"id": 20, "title": "IP_PATENT_CHAIR_C_LEG", "chars": 196, "rel": ["DesignChairCo"], "body_head": "## 模板原文\n\n> 请判断图片中的椅子是否符合外观专利几何条件：1. 椅腿呈连续C字形；2. 靠椅背一侧无垂直支撑杆；3. 两条平行底腿与地面接触。"}

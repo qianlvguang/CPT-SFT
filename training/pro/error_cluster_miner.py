@@ -118,7 +118,52 @@ def classify_error_gap(record: dict[str, Any]) -> str:
     return "missing_index_evidence"
 
 
-def _template_family_of(rec: dict[str, Any]) -> str:
+def _build_variant_to_family_map(
+    template_family_map: dict[str, Any] | None,
+) -> dict[str, str]:
+    """Inverts `{family_id: [variant_ids_or_titles]}` into a flat lookup to canonical family_id."""
+    inverted: dict[str, str] = {}
+    if not template_family_map:
+        return inverted
+    for fam_id, variants in template_family_map.items():
+        fam_str = str(fam_id).strip()
+        if not fam_str:
+            continue
+        inverted[fam_str] = fam_str
+        inverted[fam_str.lower()] = fam_str
+        if isinstance(variants, list):
+            for v in variants:
+                vs = str(v).strip()
+                if vs:
+                    inverted[vs] = fam_str
+                    inverted[vs.lower()] = fam_str
+        elif isinstance(variants, str) and variants.strip():
+            vs = variants.strip()
+            inverted[vs] = fam_str
+            inverted[vs.lower()] = fam_str
+    return inverted
+
+
+def _template_family_of(
+    rec: dict[str, Any],
+    variant_to_family: dict[str, str] | None = None,
+) -> str:
+    raw_candidates = [
+        rec.get("template_family_id"),
+        rec.get("template_id"),
+        rec.get("template_title"),
+        rec.get("title"),
+        rec.get("doc_family_id"),
+    ]
+    if variant_to_family:
+        for cand in raw_candidates:
+            c = str(cand or "").strip()
+            if not c:
+                continue
+            if c in variant_to_family:
+                return variant_to_family[c]
+            if c.lower() in variant_to_family:
+                return variant_to_family[c.lower()]
     return str(
         rec.get("template_family_id")
         or rec.get("template_id")
@@ -131,22 +176,80 @@ def _doc_family_of(rec: dict[str, Any]) -> str:
     return str(rec.get("doc_family_id") or _template_family_of(rec))
 
 
+def _build_quarantine_lookup(
+    records: list[dict[str, Any]] | None,
+    variant_to_family: dict[str, str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    lookup: dict[str, dict[str, Any]] = {}
+    for q in records or []:
+        for k in ("template_id", "id", "title", "template_title", "template_family_id"):
+            val = str(q.get(k) or "").strip()
+            if val:
+                lookup[val] = q
+                lookup[val.lower()] = q
+        q_fam = _template_family_of(q, variant_to_family)
+        if q_fam and q_fam != "unknown_family":
+            lookup[q_fam] = q
+            lookup[q_fam.lower()] = q
+    return lookup
+
+
 def mine_error_clusters(
     error_logs: list[dict[str, Any]],
+    *,
+    template_quarantine_records: list[dict[str, Any]] | None = None,
+    template_family_map: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Triages error logs into fixed-weight prescriptions vs verified CPT/SFT repairs."""
+    variant_to_family = _build_variant_to_family_map(template_family_map)
+    quarantine_lookup = _build_quarantine_lookup(template_quarantine_records, variant_to_family)
     cluster_counts: Counter[str] = Counter()
     index_prescriptions: list[dict[str, Any]] = []
     cpt_gap_rows: list[dict[str, Any]] = []
     sft_uncertainty_rows: list[dict[str, Any]] = []
     unverified_skipped = 0
+    quarantine_prescribed = 0
 
     for idx, rec in enumerate(error_logs):
+        sid = str(rec.get("sample_id") or f"err_{idx}")
+        tpl_fam = _template_family_of(rec, variant_to_family)
+        doc_fam = _doc_family_of(rec)
+
+        matched_q = None
+        for key in (
+            rec.get("template_id"),
+            rec.get("template_title"),
+            rec.get("title"),
+            rec.get("template_family_id"),
+            tpl_fam,
+        ):
+            ks = str(key or "").strip()
+            if ks and (ks in quarantine_lookup or ks.lower() in quarantine_lookup):
+                matched_q = quarantine_lookup.get(ks) or quarantine_lookup.get(ks.lower())
+                break
+
+        if matched_q is not None:
+            gap = "template_paste_bug_dirty_prompt"
+            cluster_counts[gap] += 1
+            quarantine_prescribed += 1
+            index_prescriptions.append(
+                {
+                    "sample_id": sid,
+                    "gap_category": gap,
+                    "requires_weight_update": False,
+                    "action": "fix_template_prompt_bug",
+                    "template_id": rec.get("template_id") or matched_q.get("id"),
+                    "template_title": rec.get("template_title") or rec.get("title") or matched_q.get("title"),
+                    "template_family_id": tpl_fam,
+                    "quarantine_disposition": matched_q.get("disposition", "quarantine_paste_bug"),
+                    "paste_bug_reasons": matched_q.get("paste_bug_reasons", []),
+                    "next_step": "Fix template prompt copy-paste/hygiene bug before evaluating or updating model weights.",
+                }
+            )
+            continue
+
         gap = classify_error_gap(rec)
         cluster_counts[gap] += 1
-        sid = str(rec.get("sample_id") or f"err_{idx}")
-        tpl_fam = _template_family_of(rec)
-        doc_fam = _doc_family_of(rec)
 
         if gap == "missing_index_evidence":
             index_prescriptions.append(
@@ -275,6 +378,7 @@ def mine_error_clusters(
         "cpt_gap_rows": cpt_gap_rows,
         "sft_uncertainty_rows": sft_uncertainty_rows,
         "unverified_skipped": unverified_skipped,
+        "quarantine_prescribed": quarantine_prescribed,
         "weight_update_required_ratio": round(weight_update_needed / total_errors, 4),
     }
 
@@ -357,6 +461,8 @@ def run_pro_pipeline(
     v_replay: list[dict[str, Any]],
     sft_candidates: list[dict[str, Any]],
     output_dir: Path,
+    template_quarantine_records: list[dict[str, Any]] | None = None,
+    template_family_map: dict[str, Any] | None = None,
     total_cpt_rows: int | None = None,
     val_ratio: float = 0.2,
     round_id: str = "round_01",
@@ -365,6 +471,7 @@ def run_pro_pipeline(
     seed: int = 42,
 ) -> dict[str, Any]:
     """Runs Pro gap mining, 50/30/20 incremental CPT bundling, and monotonic `sft_overlap=0` SFT isolation."""
+    variant_to_family = _build_variant_to_family_map(template_family_map)
     prev_tpl_fams: set[str] = set()
     prev_doc_fams: set[str] = set()
     prev_rounds: list[dict[str, Any]] = []
@@ -374,7 +481,11 @@ def run_pro_pipeline(
         prev_doc_fams = set(ledger_data.get("cumulative_excluded_doc_families") or [])
         prev_rounds = list(ledger_data.get("rounds") or [])
 
-    triaged = mine_error_clusters(error_logs)
+    triaged = mine_error_clusters(
+        error_logs,
+        template_quarantine_records=template_quarantine_records,
+        template_family_map=template_family_map,
+    )
     cpt_gap_rows = triaged["cpt_gap_rows"]
 
     for r in accepted_templates:
@@ -402,8 +513,8 @@ def run_pro_pipeline(
     )
 
     # Strict monotonic SFT isolation: exclude ANY template_family_id or doc_family_id from current or prior rounds
-    round_tpl_fams = {_template_family_of(r) for r in all_cpt_sources} | {
-        _template_family_of(r) for r in error_logs
+    round_tpl_fams = {_template_family_of(r, variant_to_family) for r in all_cpt_sources} | {
+        _template_family_of(r, variant_to_family) for r in error_logs
     }
     round_doc_fams = {_doc_family_of(r) for r in all_cpt_sources}
     cpt_excluded_tpl_fams = prev_tpl_fams | round_tpl_fams
@@ -412,14 +523,14 @@ def run_pro_pipeline(
     sft_isolated: list[dict[str, Any]] = []
     sft_excluded_count = 0
     for cand in list(sft_candidates) + list(triaged["sft_uncertainty_rows"]):
-        tfam = _template_family_of(cand)
+        tfam = _template_family_of(cand, variant_to_family)
         dfam = _doc_family_of(cand)
         if tfam in cpt_excluded_tpl_fams or dfam in cpt_excluded_doc_fams:
             sft_excluded_count += 1
             continue
         sft_isolated.append(cand)
 
-    sft_tpl_fams = {_template_family_of(r) for r in sft_isolated}
+    sft_tpl_fams = {_template_family_of(r, variant_to_family) for r in sft_isolated}
     sft_doc_fams = {_doc_family_of(r) for r in sft_isolated}
     sft_overlap = len(sft_tpl_fams & cpt_excluded_tpl_fams) + len(sft_doc_fams & cpt_excluded_doc_fams)
     assert sft_overlap == 0, (
@@ -473,6 +584,7 @@ def run_pro_pipeline(
         "seed": seed,
         "cluster_counts": triaged["cluster_counts"],
         "index_prescriptions_count": len(triaged["index_prescriptions"]),
+        "quarantine_prescriptions_count": triaged["quarantine_prescribed"],
         "weight_update_required_ratio": triaged["weight_update_required_ratio"],
         "unverified_skipped": triaged["unverified_skipped"],
         "pro_cpt_train_rows": len(pro_train),
@@ -531,6 +643,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--accepted-templates", type=Path, default=None)
     parser.add_argument("--v-replay", type=Path, default=None)
     parser.add_argument("--sft-candidates", type=Path, default=None)
+    parser.add_argument(
+        "--template-quarantine",
+        type=Path,
+        default=None,
+        help="Optional template_hygiene_quarantine.jsonl so dirty-template errors route to fixed-weight bug fixes",
+    )
+    parser.add_argument(
+        "--template-family-map",
+        type=Path,
+        default=None,
+        help="Optional template_family_exclusion_map.json to fold multi-version templates cleanly in iteration_ledger",
+    )
     parser.add_argument("--demo", action="store_true")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--total-cpt-rows", type=int, default=None)
@@ -556,12 +680,24 @@ def main(argv: list[str] | None = None) -> int:
     else:
         raise SystemExit("Specify --demo or --error-logs.")
 
+    quarantine_rows = (
+        load_jsonl(args.template_quarantine)
+        if (args.template_quarantine and args.template_quarantine.exists())
+        else None
+    )
+    tpl_fam_map = (
+        json.loads(args.template_family_map.read_text(encoding="utf-8"))
+        if (args.template_family_map and args.template_family_map.exists())
+        else None
+    )
     manifest = run_pro_pipeline(
         error_logs=inputs["error_logs"],
         accepted_templates=inputs["accepted_templates"],
         v_replay=inputs["v_replay"],
         sft_candidates=inputs["sft_candidates"],
         output_dir=args.output_dir,
+        template_quarantine_records=quarantine_rows,
+        template_family_map=tpl_fam_map,
         total_cpt_rows=args.total_cpt_rows,
         val_ratio=args.val_ratio,
         round_id=args.round_id,

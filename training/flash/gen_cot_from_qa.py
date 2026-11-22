@@ -42,6 +42,7 @@ from typing import Any
 THIS_DIR = Path(__file__).resolve().parent
 DEFAULT_PROMPT_PATH = THIS_DIR / "prompts" / "qa_cot_bridge_v03.md"
 DEFAULT_PROMPT_V04_PATH = THIS_DIR / "prompts" / "qa_cot_bridge_v04.md"
+DEFAULT_PROMPT_V05_PATH = THIS_DIR / "prompts" / "qa_cot_bridge_v05.md"
 
 CANONICAL_TASK_TYPES = ("fact", "condition", "comparison", "synthesis", "insufficient", "audit")
 TASK_TYPE_ALIASES: dict[str, str] = {
@@ -1127,6 +1128,80 @@ def generate_mock_cot_v04_response(
     }
 
 
+def render_cot_v05_prompt(
+    template_text: str,
+    *,
+    task_type: str,
+    answerable: bool,
+    user_given_rules: str,
+    entity_kb_reference: str,
+    entity_distractors_hint: str,
+    question: str,
+    clean_gold_answer: str,
+    audit_archetype: str = "boolean_rule_reverse_elim",
+    boolean_rule_expr: str = "all_and",
+    reverse_elimination: bool = False,
+    title_image_conflict_mode: bool = True,
+) -> str:
+    prompt = render_cot_v04_prompt(
+        template_text,
+        task_type=task_type,
+        answerable=answerable,
+        user_given_rules=user_given_rules,
+        entity_kb_reference=entity_kb_reference,
+        entity_distractors_hint=entity_distractors_hint,
+        question=question,
+        clean_gold_answer=clean_gold_answer,
+    )
+    extra = {
+        "{{audit_archetype}}": audit_archetype,
+        "{{boolean_rule_expr}}": boolean_rule_expr,
+        "{{reverse_elimination}}": str(reverse_elimination).lower(),
+        "{{title_image_conflict_mode}}": str(title_image_conflict_mode).lower(),
+    }
+    for k, v in extra.items():
+        prompt = prompt.replace(k, v)
+    return prompt
+
+
+def generate_mock_cot_v05_response(
+    *,
+    task_type: str,
+    answerable: bool,
+    question: str,
+    clean_gold_answer: str,
+    gold_entity_anchors: list[str],
+    entity_sources: list[dict[str, Any]],
+    entity_distractor_subjects: list[str],
+    rule_gold_keys: list[str],
+    rule_distractor_keys: list[str],
+    rule_source_map: dict[str, dict[str, Any]],
+    audit_archetype: str = "boolean_rule_reverse_elim",
+    boolean_rule_expr: str = "all_and",
+    reverse_elimination: bool = False,
+) -> dict[str, Any]:
+    """Generates rule-grounded v0.5 internalized CoT binding entity knowledge to rule clauses."""
+    base = generate_mock_cot_v04_response(
+        task_type=task_type,
+        answerable=answerable,
+        question=question,
+        clean_gold_answer=clean_gold_answer,
+        gold_entity_anchors=gold_entity_anchors,
+        entity_sources=entity_sources,
+        entity_distractor_subjects=entity_distractor_subjects,
+        rule_gold_keys=rule_gold_keys,
+        rule_distractor_keys=rule_distractor_keys,
+        rule_source_map=rule_source_map,
+    )
+    extra_clause = (
+        f"最后执行模板规则绑定校验（范式={audit_archetype}，逻辑={boolean_rule_expr}，"
+        f"反向剔除={'开启' if reverse_elimination else '关闭'}）："
+        "严格隔离售卖主体与背景宿主，核实图文一致性冲突及常见词/适配词豁免边界后收敛裁决。"
+    )
+    base["reasoning"] = f"{base['reasoning']}{extra_clause}"
+    return base
+
+
 def call_qwen_teacher_api(
     *,
     api_base: str,
@@ -1281,11 +1356,21 @@ def convert_cot_to_midtrain_prose(
         if entity_distractor_subjects
         else ""
     )
+    # Strip JSON verdict wrapper if present so CPT mid-training prose stays pure encyclopedic text
+    clean_conclusion = clean_gold_answer.strip()
+    if clean_conclusion.startswith("{") and clean_conclusion.endswith("}"):
+        try:
+            parsed_ans = json.loads(clean_conclusion)
+            if isinstance(parsed_ans, dict) and parsed_ans.get("reason"):
+                clean_conclusion = str(parsed_ans["reason"]).strip()
+        except json.JSONDecodeError:
+            pass
+
     prose_body = (
         f"{header}\n"
         f"[核心判定命题] {question}\n"
         f"[本体推演知识] {cleaned_reason}\n"
-        f"[稳定结论锚点] {clean_gold_answer}"
+        f"[稳定结论锚点] {clean_conclusion}"
         f"{diff_note}"
     )
     return {
@@ -1344,27 +1429,33 @@ def run_cot_generation_pipeline(
     smoke_sample: int = 0,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Runs QA->CoT v0.4 internalized (or v0.3 rag_citation) bridging & dual-mode SFT/CPT-prose export."""
-    if cot_mode not in {"internalized", "rag_citation"}:
+    """Runs QA->CoT v0.4/v0.5 internalized (or v0.3 rag_citation) bridging & dual-mode SFT/CPT-prose export."""
+    if cot_mode not in {"internalized", "template_rule_v05", "rag_citation"}:
         raise ValueError(f"Unsupported cot_mode: {cot_mode}")
 
+    is_internalized_family = cot_mode in {"internalized", "template_rule_v05"}
     effective_ratio = (
         target_cot_direct_ratio
         if target_cot_direct_ratio is not None
-        else (0.7 if cot_mode == "internalized" else 0.8)
+        else (0.7 if is_internalized_family else 0.8)
     )
     do_clean_twins = (
         generate_clean_direct_twins
         if generate_clean_direct_twins is not None
-        else (cot_mode == "internalized")
+        else is_internalized_family
     )
 
-    effective_prompt_path = prompt_path or (
-        DEFAULT_PROMPT_V04_PATH if cot_mode == "internalized" else DEFAULT_PROMPT_PATH
-    )
+    if prompt_path:
+        effective_prompt_path = prompt_path
+    elif cot_mode == "template_rule_v05":
+        effective_prompt_path = DEFAULT_PROMPT_V05_PATH
+    elif cot_mode == "internalized":
+        effective_prompt_path = DEFAULT_PROMPT_V04_PATH
+    else:
+        effective_prompt_path = DEFAULT_PROMPT_PATH
     template_text = effective_prompt_path.read_text(encoding="utf-8")
 
-    do_dedup = (cot_mode == "internalized") if dedup is None else dedup
+    do_dedup = is_internalized_family if dedup is None else dedup
     if do_dedup:
         active_records, dedup_stats = dedup_qa_records(qa_records)
     else:
@@ -1413,7 +1504,7 @@ def run_cot_generation_pipeline(
         answerable = bool(raw.get("answerable", True))
         question = str(raw.get("question") or "").strip()
 
-        if cot_mode == "internalized":
+        if is_internalized_family:
             ctx_v04 = split_evidence_by_mutability(
                 raw,
                 distractor_pool=distractor_pool,
@@ -1422,17 +1513,38 @@ def run_cot_generation_pipeline(
             )
             for mk, mv in ctx_v04["split_counts"].items():
                 mutability_totals[mk] += mv
-            prompt = render_cot_v04_prompt(
-                template_text,
-                task_type=task_type,
-                answerable=answerable,
-                user_given_rules=ctx_v04["user_given_rules"],
-                entity_kb_reference=ctx_v04["entity_kb_reference"],
-                entity_distractors_hint=ctx_v04["entity_distractors_hint"],
-                question=question,
-                clean_gold_answer=ctx_v04["clean_gold_answer"],
-            )
             gold_answer_target = ctx_v04["clean_gold_answer"]
+            if cot_mode == "template_rule_v05":
+                if raw.get("json_output_contract", True) and not gold_answer_target.strip().startswith("{"):
+                    gold_answer_target = json.dumps(
+                        {"res": bool(raw.get("res", answerable)), "reason": gold_answer_target},
+                        ensure_ascii=False,
+                    )
+                prompt = render_cot_v05_prompt(
+                    template_text,
+                    task_type=task_type,
+                    answerable=answerable,
+                    user_given_rules=ctx_v04["user_given_rules"],
+                    entity_kb_reference=ctx_v04["entity_kb_reference"],
+                    entity_distractors_hint=ctx_v04["entity_distractors_hint"],
+                    question=question,
+                    clean_gold_answer=gold_answer_target,
+                    audit_archetype=str(raw.get("audit_archetype") or "boolean_rule_reverse_elim"),
+                    boolean_rule_expr=str(raw.get("boolean_rule_expr") or "all_and"),
+                    reverse_elimination=bool(raw.get("reverse_elimination", False)),
+                    title_image_conflict_mode=bool(raw.get("title_image_conflict_mode", True)),
+                )
+            else:
+                prompt = render_cot_v04_prompt(
+                    template_text,
+                    task_type=task_type,
+                    answerable=answerable,
+                    user_given_rules=ctx_v04["user_given_rules"],
+                    entity_kb_reference=ctx_v04["entity_kb_reference"],
+                    entity_distractors_hint=ctx_v04["entity_distractors_hint"],
+                    question=question,
+                    clean_gold_answer=gold_answer_target,
+                )
             source_bundle_val = ctx_v04["user_given_rules"]
             user_content_val = ctx_v04["user_prompt"]
             sys_prompt_val = DEFAULT_V04_SYSTEM_PROMPT
@@ -1470,12 +1582,28 @@ def run_cot_generation_pipeline(
                         "reasoning": "参考答案指出合规。[S1]",
                         "final_answer": gold_answer_target,
                     }
+                elif cot_mode == "template_rule_v05":
+                    resp = generate_mock_cot_v05_response(
+                        task_type=task_type,
+                        answerable=answerable,
+                        question=question,
+                        clean_gold_answer=gold_answer_target,
+                        gold_entity_anchors=ctx_v04["gold_entity_anchors"],
+                        entity_sources=ctx_v04["entity_sources"],
+                        entity_distractor_subjects=ctx_v04["entity_distractor_subjects"],
+                        rule_gold_keys=ctx_v04["rule_gold_keys"],
+                        rule_distractor_keys=ctx_v04["rule_distractor_keys"],
+                        rule_source_map=ctx_v04["rule_source_map"],
+                        audit_archetype=str(raw.get("audit_archetype") or "boolean_rule_reverse_elim"),
+                        boolean_rule_expr=str(raw.get("boolean_rule_expr") or "all_and"),
+                        reverse_elimination=bool(raw.get("reverse_elimination", False)),
+                    )
                 elif cot_mode == "internalized":
                     resp = generate_mock_cot_v04_response(
                         task_type=task_type,
                         answerable=answerable,
                         question=question,
-                        clean_gold_answer=ctx_v04["clean_gold_answer"],
+                        clean_gold_answer=gold_answer_target,
                         gold_entity_anchors=ctx_v04["gold_entity_anchors"],
                         entity_sources=ctx_v04["entity_sources"],
                         entity_distractor_subjects=ctx_v04["entity_distractor_subjects"],
@@ -1509,11 +1637,11 @@ def run_cot_generation_pipeline(
 
             reasoning = str(resp.get("reasoning") or "").strip()
             final_answer = str(resp.get("final_answer") or gold_answer_target).strip()
-            if cot_mode == "internalized":
+            if is_internalized_family:
                 report = verify_cot_v04_8gates(
                     reasoning=reasoning,
                     final_answer=final_answer,
-                    clean_gold_answer=ctx_v04["clean_gold_answer"],
+                    clean_gold_answer=gold_answer_target,
                     task_type=task_type,
                     answerable=answerable,
                     gold_entity_anchors=ctx_v04["gold_entity_anchors"],
@@ -1567,7 +1695,7 @@ def run_cot_generation_pipeline(
             cot_passed_rows.append(sft_row)
             if do_clean_twins:
                 anchors_for_twin = (
-                    ctx_v04["gold_entity_anchors"] if cot_mode == "internalized" else []
+                    ctx_v04["gold_entity_anchors"] if is_internalized_family else []
                 )
                 clean_direct_twin_rows.append(
                     build_clean_direct_twin_row(
@@ -1584,7 +1712,7 @@ def run_cot_generation_pipeline(
                         cot_mode=cot_mode,
                     )
                 )
-            if cot_mode == "internalized":
+            if is_internalized_family:
                 midtrain_prose_rows.append(
                     convert_cot_to_midtrain_prose(
                         sample_id=sample_id,
@@ -1650,7 +1778,7 @@ def run_cot_generation_pipeline(
             "soft_warnings": best_report["soft_warnings"],
             "metrics": best_report["metrics"],
         }
-        if cot_mode == "internalized":
+        if is_internalized_family:
             audit_entry["split_counts"] = ctx_v04["split_counts"]
             audit_entry["rule_distractor_keys"] = ctx_v04["rule_distractor_keys"]
             audit_entry["entity_distractor_subjects"] = ctx_v04["entity_distractor_subjects"]
@@ -1728,7 +1856,11 @@ def run_cot_generation_pipeline(
         else None
     )
     manifest = {
-        "schema": "qa_cot_v0.4" if cot_mode == "internalized" else "qa_cot_v0.3",
+        "schema": (
+            "qa_cot_v0.5"
+            if cot_mode == "template_rule_v05"
+            else ("qa_cot_v0.4" if cot_mode == "internalized" else "qa_cot_v0.3")
+        ),
         "cot_mode": cot_mode,
         "teacher_model": model_id if mode == "vllm" else f"mock({model_id})",
         "thinking_budget": thinking_budget,
@@ -1773,9 +1905,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--demo", action="store_true", help="Run on bundled demo fixture")
     parser.add_argument(
         "--cot-mode",
-        choices=["internalized", "rag_citation"],
+        choices=["internalized", "template_rule_v05", "rag_citation"],
         default="internalized",
-        help="v0.4 internalized knowledge vs v0.3 legacy RAG citation mode",
+        help="v0.5 template-rule / v0.4 internalized knowledge vs v0.3 legacy RAG citation mode",
     )
     parser.add_argument("--no-dedup", action="store_true", help="Disable canonical QA dedup")
     parser.add_argument("--no-clean-direct-twins", action="store_true", help="Disable rationale-first direct twins")
@@ -1801,7 +1933,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.demo:
         demo_file = (
             "qa_kb_v04_example.jsonl"
-            if args.cot_mode == "internalized"
+            if args.cot_mode in {"internalized", "template_rule_v05"}
             else "qa_kb_raw_example.jsonl"
         )
         input_path = THIS_DIR / "examples" / demo_file

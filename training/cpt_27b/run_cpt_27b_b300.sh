@@ -20,6 +20,8 @@ LIB_DIR="$(cd "$SCRIPT_DIR/../lib" && pwd)"
 source "$LIB_DIR/_core.sh"
 # shellcheck source=../lib/hw_b300.sh
 source "$LIB_DIR/hw_b300.sh"
+# shellcheck source=../lib/model_profiles.sh
+source "$LIB_DIR/model_profiles.sh"
 
 usage() {
   cat <<'EOF'
@@ -35,6 +37,7 @@ Options:
   --train-iters <n>            Override train_iters explicitly
   --stage2-decay-iters <n>     Explicit WSD linear decay steps for stage2
   --tuner-type <full|lora>     Override TUNER_TYPE (default: full)
+  --storage-tier <tier>        notebook | share1 (default: notebook)
   --smoke                      Run 10-step smoke check
   --launch                     Actually launch training (default is dry-run unless --launch is passed)
   --dry-run                    Force dry-run even if --launch is passed
@@ -70,6 +73,7 @@ CLI_EPOCHS="${EPOCHS:-}"
 CLI_TRAIN_ITERS="${TRAIN_ITERS:-}"
 CLI_STAGE2_DECAY_ITERS="${STAGE2_DECAY_ITERS:-}"
 CLI_TUNER_TYPE="${TUNER_TYPE:-}"
+CLI_STORAGE_TIER="${STORAGE_TIER:-notebook}"
 CLI_SMOKE="${SMOKE:-0}"
 LAUNCH_FLAG=0
 FORCE_DRY_RUN="${DRY_RUN:-}"
@@ -117,6 +121,11 @@ while [[ $# -gt 0 ]]; do
       CLI_TUNER_TYPE="$2"
       shift 2
       ;;
+    --storage-tier)
+      [[ $# -ge 2 ]] || die 2 "--storage-tier requires a value"
+      CLI_STORAGE_TIER="$2"
+      shift 2
+      ;;
     --smoke)
       CLI_SMOKE=1
       shift
@@ -161,9 +170,17 @@ else
 fi
 
 # Configurable roots (override DATA_ROOT / OUTPUT_ROOT or AUTOVISION_ROOT for cluster paths)
-AUTOVISION_ROOT="${AUTOVISION_ROOT:-/data/autovision-cfs/autovision-notebook}"
-DATA_ROOT="${DATA_ROOT:-${AUTOVISION_ROOT}/algo4/tpz/data/v-CPT/pt}"
-OUTPUT_ROOT="${OUTPUT_ROOT:-${AUTOVISION_ROOT}/algo4/tpz/fine-tunning}"
+if [[ "$CLI_STORAGE_TIER" == "share1" || "$CLI_STORAGE_TIER" == "share-1" ]]; then
+  SHARE1_RESOLVED="$(resolve_storage_root share1)"
+  AUTOVISION_ROOT="${AUTOVISION_ROOT:-${SHARE1_RESOLVED}}"
+  DATA_ROOT="${DATA_ROOT:-${SHARE1_RESOLVED}/v-CPT/pt}"
+  OUTPUT_ROOT="${OUTPUT_ROOT:-${SHARE1_RESOLVED}/fine-tunning}"
+else
+  AUTOVISION_ROOT="${AUTOVISION_ROOT:-/data/autovision-cfs/autovision-notebook}"
+  DATA_ROOT="${DATA_ROOT:-${AUTOVISION_ROOT}/algo4/tpz/data/v-CPT/pt}"
+  OUTPUT_ROOT="${OUTPUT_ROOT:-${AUTOVISION_ROOT}/algo4/tpz/fine-tunning}"
+fi
+export STORAGE_TIER="$CLI_STORAGE_TIER"
 
 PROFILE_MBS=""
 PROFILE_GBS=""
@@ -289,6 +306,10 @@ if [[ -n "$CLI_TRAIN_ITERS" ]]; then
 fi
 if [[ -n "$CLI_STAGE2_DECAY_ITERS" ]]; then
   export STAGE2_DECAY_ITERS="$CLI_STAGE2_DECAY_ITERS"
+fi
+
+if [[ "$EFFECTIVE_DRY_RUN" == "0" ]]; then
+  check_disk_headroom_gb "$OUTPUT_DIR_VAL" 250
 fi
 
 if (( ${#EXTRA_ARGS[@]} > 0 )); then

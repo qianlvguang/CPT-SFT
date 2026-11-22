@@ -40,9 +40,10 @@ STOPPED_DOMAINS = {"logo", "audit", "doc", "overview", "lace", "long"}
 ANIME_IP_DOMAINS = {"ip", "dex", "bc", "figure"}
 MOVE_DOMAINS = {"move", "ability"}
 BRAND_DOMAINS = {"brand", "craft", "entity"}
+DESIGN_PATENT_DOMAINS = {"design_patent", "trade_dress"}
 SYMBOL_FLAG_DOMAINS = {"flag"}
 SYMBOL_GEO_DOMAINS = {"geo"}
-SPORTS_PARENT_DOMAINS = {"sports_league", "league", "kb_sports_parent"}
+SPORTS_PARENT_DOMAINS = {"sports_league", "league", "kb_sports_parent", "collegiate", "ncaa", "federation", "university_sports"}
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -79,7 +80,7 @@ def expand_sports_hierarchy(records: list[dict[str, Any]]) -> tuple[list[dict[st
             for sub in sub_entities:
                 child_count += 1
                 sub_kind = str(sub.get("sub_kind") or "crest").strip().lower()
-                child_domain = "brand" if sub_kind in {"crest", "badge", "kit"} else "symbol"
+                child_domain = "brand" if sub_kind in {"crest", "badge", "kit", "wordmark", "mascot", "emblem"} else "symbol"
                 expanded.append(
                     {
                         "entity_id": str(sub.get("sub_id") or f"{parent_id}_sub_{child_count}"),
@@ -149,6 +150,31 @@ def route_entity_domain(entity: dict[str, Any]) -> dict[str, Any]:
             **entity,
             "action": "generate",
             "generation_route": route_name,
+            "endpoint": "/v1/images/edits",
+            "forbid_pure_t2i": True,
+            "require_vlm_count_ocr_check": True,
+            "max_gen_images": 3,
+            "pack_top_k": 3,
+            "stop_reason": None,
+        }
+
+    if domain in DESIGN_PATENT_DOMAINS:
+        if not has_vector_base:
+            return {
+                **entity,
+                "action": "pending_structure_ref",
+                "generation_route": "needs_structure_reference",
+                "endpoint": None,
+                "forbid_pure_t2i": True,
+                "require_vlm_count_ocr_check": True,
+                "max_gen_images": 0,
+                "pack_top_k": 0,
+                "stop_reason": "missing_structure_ref_forbid_pure_t2i",
+            }
+        return {
+            **entity,
+            "action": "generate",
+            "generation_route": "edit_structural_anatomy",
             "endpoint": "/v1/images/edits",
             "forbid_pure_t2i": True,
             "require_vlm_count_ocr_check": True,
@@ -289,6 +315,122 @@ def recycle_gen_kb_v1(
         audit_log.append({**row, "disposition": disposition})
 
     return recycled_positives, recycled_cf_pairs, audit_log
+
+
+def ingest_t1_triage_ledger(
+    t1_records: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Routes T1 judge triage buckets (`faithful` / `derivative` / `reject`) + locked pool checks.
+
+    T1 rules (Qwen3.5-9B judge):
+      - `locked_consumed=True` (e.g. v2_omni_full_run1 11,346 imgs): counted as locked, never overwritten.
+      - `faithful`: faithfulness >= 0.80 and not stylized -> positive candidates for packing.
+      - `derivative`: stylized derivative with recognizable subject (f >= 0.40, q >= 0.70)
+        -> `ch_v2_derivative_pair` dual-image CPT rows (`[ref_image, gen_image]`).
+      - `reject`: element error/collapse/unrecognizable or q < 0.50 -> `ch_v2_cf_pair` dual-image hard negatives.
+    """
+    t1_positives: list[dict[str, Any]] = []
+    derivative_pairs: list[dict[str, Any]] = []
+    t1_cf_pairs: list[dict[str, Any]] = []
+    counts: Counter[str] = Counter()
+    locked_consumed_count = 0
+
+    for idx, row in enumerate(t1_records):
+        if row.get("locked_consumed"):
+            locked_consumed_count += 1
+            counts["locked_consumed"] += 1
+            continue
+
+        faith = float(row.get("faithfulness", 0.0))
+        qual = float(row.get("quality", 0.0))
+        is_deriv_style = bool(row.get("derivative_style", False))
+        verdict = str(row.get("verdict") or "").strip().lower()
+        if verdict not in {"faithful", "derivative", "reject"}:
+            if is_deriv_style and faith >= 0.40 and qual >= 0.70:
+                verdict = "derivative"
+            elif faith >= 0.80 and not is_deriv_style and qual >= 0.50:
+                verdict = "faithful"
+            else:
+                verdict = "reject"
+
+        counts[verdict] += 1
+        eid = str(row.get("entity_id") or f"t1_ent_{idx}")
+        fam_id = str(row.get("doc_family_id") or f"fam_{eid}")
+        tpl_fam = str(row.get("template_family_id") or "")
+        ref_img = str(row.get("ref_image") or row.get("ref_image_path") or "").strip()
+        gen_img = str(row.get("gen_image") or row.get("image_path") or "").strip()
+        title = str(row.get("title") or eid)
+        reason = str(row.get("reason") or "T1 triage evaluation")
+
+        if verdict == "faithful" and gen_img:
+            t1_positives.append(
+                {
+                    "entity_id": eid,
+                    "doc_family_id": fam_id,
+                    "image_path": gen_img,
+                    "vlm_score": max(qual, faith),
+                    "source": "t1_triage_faithful",
+                }
+            )
+        elif verdict == "derivative" and ref_img and gen_img:
+            pair = {
+                "sample_id": f"t1_deriv_{row.get('sample_id') or idx}",
+                "entity_id": eid,
+                "doc_family_id": fam_id,
+                "channel": "ch_v2_derivative_pair",
+                "images": [ref_img, gen_img],
+                "is_synthetic_image": True,
+                "synthetic_image_count": 1,
+                "t1_verdict": "derivative",
+                "faithfulness": faith,
+                "quality": qual,
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": (
+                            f"<image>\n<image>\n[可核验二创视觉对照 · {title}]\n"
+                            f"图1为标准参考图形，图2为风格化二创渲染（忠实度={faith:.2f}，画质={qual:.2f}）。"
+                            f"尽管采用风格化笔触重绘，其主体轮廓与关键识别要素与图1一致（依据：{reason}），应识别为可核验二创。"
+                        ),
+                    }
+                ],
+            }
+            if tpl_fam:
+                pair["template_family_id"] = tpl_fam
+            derivative_pairs.append(pair)
+        elif verdict == "reject" and ref_img and gen_img:
+            cf = {
+                "sample_id": f"t1_rej_{row.get('sample_id') or idx}",
+                "entity_id": eid,
+                "doc_family_id": fam_id,
+                "channel": "ch_v2_cf_pair",
+                "images": [ref_img, gen_img],
+                "is_synthetic_image": True,
+                "synthetic_image_count": 1,
+                "t1_verdict": "reject",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": (
+                            f"<image>\n<image>\n[T1分流反事实负例 · {title}]\n"
+                            f"图1为官方标准基准图；图2因 {reason}（忠实度={faith:.2f}，画质={qual:.2f}）被裁决为 reject 畸变件，不得视作有效本体匹配。"
+                        ),
+                    }
+                ],
+            }
+            if tpl_fam:
+                cf["template_family_id"] = tpl_fam
+            t1_cf_pairs.append(cf)
+
+    summary = {
+        "total_t1_records": len(t1_records),
+        "locked_consumed_skipped": locked_consumed_count,
+        "verdict_counts": dict(sorted(counts.items())),
+        "faithful_positives_extracted": len(t1_positives),
+        "derivative_pairs_built": len(derivative_pairs),
+        "reject_cf_pairs_built": len(t1_cf_pairs),
+    }
+    return t1_positives, derivative_pairs, t1_cf_pairs, summary
 
 
 def _call_qwen_image_vllm_omni(
@@ -517,13 +659,14 @@ def run_v2_image_pipeline(
     entities: list[dict[str, Any]],
     output_dir: Path,
     v1_audit_records: list[dict[str, Any]] | None = None,
+    t1_triage_records: list[dict[str, Any]] | None = None,
     mode: str = "mock",
     api_base: str = "http://127.0.0.1:8000",
     model_id: str = "Qwen-Image-2.1",
     max_pack_images: int = 4,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Executes Domain Routing -> Sports Expansion -> V1 Recycling -> Multi-Image Doc Packing."""
+    """Executes Domain Routing -> Sports Expansion -> V1 Recycling & T1 Triage -> Multi-Image Doc Packing."""
     output_dir.mkdir(parents=True, exist_ok=True)
     img_out_dir = output_dir / "generated_images"
 
@@ -553,13 +696,15 @@ def run_v2_image_pipeline(
     recycled_pos, recycled_cf, recycled_audit = recycle_gen_kb_v1(v1_audit_records or [])
     recycle_counts = Counter(item["disposition"] for item in recycled_audit)
 
+    t1_pos, t1_deriv_pairs, t1_cf_pairs, t1_summary = ingest_t1_triage_ledger(t1_triage_records or [])
+
     packed_docs, rejected_cf_pairs = pack_multi_image_cpt_docs(
         routed_entities,
         candidates_by_entity,
-        recycled_positives=recycled_pos,
+        recycled_positives=recycled_pos + t1_pos,
         max_pack_images=max_pack_images,
     )
-    all_cf_pairs = rejected_cf_pairs + recycled_cf
+    all_cf_pairs = rejected_cf_pairs + recycled_cf + t1_cf_pairs
 
     # Invariants audit
     max_doc_repeat = max((int(d.get("doc_text_repeat", 1)) for d in packed_docs), default=1)
@@ -572,6 +717,7 @@ def run_v2_image_pipeline(
     requests_path = output_dir / "v2_generation_requests.jsonl"
     packed_path = output_dir / "v2_packed_cpt_docs.jsonl"
     cf_path = output_dir / "v2_cf_neg_pairs.jsonl"
+    deriv_path = output_dir / "v2_derivative_pairs.jsonl"
     v1_audit_path = output_dir / "v2_recycled_v1_audit.jsonl"
     manifest_path = output_dir / "v2_pipeline_manifest.json"
 
@@ -579,6 +725,7 @@ def run_v2_image_pipeline(
     write_jsonl(requests_path, all_requests)
     write_jsonl(packed_path, packed_docs)
     write_jsonl(cf_path, all_cf_pairs)
+    write_jsonl(deriv_path, t1_deriv_pairs)
     write_jsonl(v1_audit_path, recycled_audit)
 
     manifest = {
@@ -593,16 +740,19 @@ def run_v2_image_pipeline(
         "planned_generation_requests": len(all_requests),
         "flag_pure_t2i_violations": flag_t2i_violations,
         "v1_recycle_counts": dict(sorted(recycle_counts.items())),
+        "t1_triage_summary": t1_summary,
         "packed_cpt_doc_rows": len(packed_docs),
         "total_packed_images": total_packed_imgs,
         "avg_images_per_packed_doc": round(total_packed_imgs / len(packed_docs), 2) if packed_docs else 0.0,
         "max_doc_text_repeat": max_doc_repeat,
         "cf_neg_pair_rows": len(all_cf_pairs),
+        "derivative_pair_rows": len(t1_deriv_pairs),
         "artifacts": {
             "v2_routing_table": str(routing_path),
             "v2_generation_requests": str(requests_path),
             "v2_packed_cpt_docs": str(packed_path),
             "v2_cf_neg_pairs": str(cf_path),
+            "v2_derivative_pairs": str(deriv_path),
             "v2_recycled_v1_audit": str(v1_audit_path),
         },
     }
@@ -617,6 +767,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--entities", type=Path, default=None, help="Path to kb_entities+visual_prompts JSONL")
     parser.add_argument("--v1-audit", type=Path, default=None, help="Optional gen_kb_v1 audit JSONL")
+    parser.add_argument("--t1-triage-ledger", type=Path, default=None, help="Optional T1 judge triage ledger JSONL")
     parser.add_argument("--demo", action="store_true", help="Run on bundled examples/v2_image_*_sample.jsonl")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--mode", choices=["mock", "vllm_omni"], default="mock")
@@ -640,10 +791,16 @@ def main(argv: list[str] | None = None) -> int:
 
     entities = load_jsonl(entities_path)
     v1_audit = load_jsonl(v1_audit_path) if (v1_audit_path and v1_audit_path.exists()) else []
+    t1_records = (
+        load_jsonl(args.t1_triage_ledger)
+        if (args.t1_triage_ledger and args.t1_triage_ledger.exists())
+        else []
+    )
     manifest = run_v2_image_pipeline(
         entities=entities,
         output_dir=args.output_dir,
         v1_audit_records=v1_audit,
+        t1_triage_records=t1_records,
         mode=args.mode,
         api_base=args.api_base,
         model_id=args.model_id,

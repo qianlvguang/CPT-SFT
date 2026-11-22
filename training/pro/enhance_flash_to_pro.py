@@ -20,6 +20,7 @@ Shares the exact same raw data pool as Flash and adds 4 programmatic upgrades:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import random
 import sys
@@ -328,6 +329,74 @@ def evaluate_canary_and_wise_ft(
     }
 
 
+def _infer_source_run(rec: dict[str, Any], path: Path | None = None) -> str:
+    explicit = str(rec.get("source_run") or rec.get("run_id") or "").strip().lower()
+    if explicit:
+        return explicit
+    if path is not None:
+        stem = path.stem.lower()
+        for known in ("sch_v04", "sch_ood", "trial100", "v2_omni_full_run1"):
+            if known in stem or any(known in p.lower() for p in path.parts):
+                return known
+        return stem
+    return "unknown_run"
+
+
+def aggregate_dpo_rejected_runs(
+    run_paths: list[Path],
+    *,
+    excluded_runs: tuple[str, ...] | set[str] = ("sch_v04", "sch_ood"),
+    discard_runs: tuple[str, ...] | set[str] = ("trial100",),
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Merges multi-run rejected CoT / DPO inventories while blocking OOD runs and junk trials."""
+    excl_set = {str(x).strip().lower() for x in excluded_runs if str(x).strip()}
+    junk_set = {str(x).strip().lower() for x in discard_runs if str(x).strip()}
+    seen_keys: set[tuple[str, str]] = set()
+    aggregated: list[dict[str, Any]] = []
+    per_run_counts: Counter[str] = Counter()
+    input_rows = 0
+    ood_blocked = 0
+    junk_discarded = 0
+    duplicates_removed = 0
+
+    for p in run_paths:
+        if not p.exists():
+            continue
+        for rec in load_jsonl(p):
+            input_rows += 1
+            run_name = _infer_source_run(rec, p)
+            if rec.get("ood_locked") or run_name in excl_set:
+                ood_blocked += 1
+                continue
+            if run_name in junk_set:
+                junk_discarded += 1
+                continue
+
+            sid = str(rec.get("sample_id") or "").strip()
+            rej_text = str(rec.get("rejected_response") or rec.get("rejected") or "")
+            rej_digest = hashlib.sha256(rej_text.encode("utf-8")).hexdigest()
+            dedup_key = (sid, rej_digest)
+            if dedup_key in seen_keys:
+                duplicates_removed += 1
+                continue
+            seen_keys.add(dedup_key)
+
+            item = dict(rec)
+            item["source_run"] = run_name
+            aggregated.append(item)
+            per_run_counts[run_name] += 1
+
+    report = {
+        "input_rows": input_rows,
+        "kept_rows": len(aggregated),
+        "ood_blocked": ood_blocked,
+        "junk_discarded": junk_discarded,
+        "duplicates_removed": duplicates_removed,
+        "per_run_counts": dict(sorted(per_run_counts.items())),
+    }
+    return aggregated, report
+
+
 def build_pro_preference_and_bsd_pack(
     cot_passed: list[dict[str, Any]],
     cot_rejected: list[dict[str, Any]],
@@ -407,9 +476,21 @@ def enhance_flash_to_pro(
     max_row_repeats: int = 2,
     max_qa_prose_share: float = 0.15,
     max_synth_image_share: float = 0.25,
+    excluded_runs: tuple[str, ...] | set[str] = ("sch_v04", "sch_ood"),
+    dpo_aggregation_report: dict[str, Any] | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Runs all 4 Pro enhancements on Flash's source pool and writes `bundle_pro`."""
+    excl_run_set = {str(x).strip().lower() for x in excluded_runs if str(x).strip()}
+    direct_ood_blocked = 0
+    filtered_rejected: list[dict[str, Any]] = []
+    for r in cot_rejected:
+        rn = _infer_source_run(r)
+        if r.get("ood_locked") or rn in excl_run_set or rn == "trial100":
+            direct_ood_blocked += 1
+            continue
+        filtered_rejected.append(r)
+
     curated_train, curate_stats = curate_high_value_midtrain(
         flash_train_rows,
         val_rows=flash_val_rows,
@@ -425,7 +506,7 @@ def enhance_flash_to_pro(
     val_fams = {str(r.get("doc_family_id") or "") for r in pro_val if r.get("doc_family_id")}
     dpo_kto_pairs, opd_bsd_seeds = build_pro_preference_and_bsd_pack(
         cot_passed,
-        cot_rejected,
+        filtered_rejected,
         excluded_doc_families=val_fams,
     )
 
@@ -446,10 +527,23 @@ def enhance_flash_to_pro(
     align_path.write_text(json.dumps(alignment_audit, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     wise_path.write_text(json.dumps(canary_wise_ft, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    dpo_inv_report = dict(
+        dpo_aggregation_report
+        or {
+            "input_rows": len(cot_rejected),
+            "kept_rows": len(filtered_rejected),
+            "ood_blocked": direct_ood_blocked,
+            "junk_discarded": 0,
+            "duplicates_removed": 0,
+            "per_run_counts": {},
+        }
+    )
     manifest = {
         "schema": "pro_enhanced_same_source_v2",
+        "deployment_scope": "pro_future_deferred",
         "seed": seed,
         "curation": curate_stats,
+        "dpo_inventory_aggregation": dpo_inv_report,
         "alignment_summary": {
             "cross_modal_aligned_count": alignment_audit["cross_modal_aligned_count"],
             "curated_rows_tagged_aligned": alignment_audit["curated_rows_tagged_aligned"],
@@ -517,8 +611,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--flash-midtrain-train", type=Path, default=None)
     parser.add_argument("--flash-midtrain-val", type=Path, default=None)
-    parser.add_argument("--cot-passed", type=Path, default=None)
-    parser.add_argument("--cot-rejected", type=Path, default=None)
+    parser.add_argument("--cot-passed", nargs="+", type=Path, default=None)
+    parser.add_argument("--cot-rejected", nargs="+", type=Path, default=None)
+    parser.add_argument(
+        "--exclude-ood-runs",
+        nargs="*",
+        default=["sch_v04", "sch_ood"],
+        help="OOD-locked run IDs strictly blocked from Pro DPO aggregation",
+    )
     parser.add_argument("--v2-packed-docs", type=Path, default=None)
     parser.add_argument("--canary-metrics", type=Path, default=None)
     parser.add_argument("--demo", action="store_true")
@@ -554,11 +654,19 @@ def main(argv: list[str] | None = None) -> int:
                 seed=args.seed,
             )
     elif args.flash_midtrain_train and args.flash_midtrain_val:
+        passed_rows: list[dict[str, Any]] = []
+        for p in args.cot_passed or []:
+            if p.exists():
+                passed_rows.extend(load_jsonl(p))
+        rejected_rows, dpo_agg_report = aggregate_dpo_rejected_runs(
+            [p for p in (args.cot_rejected or []) if p.exists()],
+            excluded_runs=tuple(args.exclude_ood_runs),
+        )
         manifest = enhance_flash_to_pro(
             flash_train_rows=load_jsonl(args.flash_midtrain_train),
             flash_val_rows=load_jsonl(args.flash_midtrain_val),
-            cot_passed=load_jsonl(args.cot_passed) if (args.cot_passed and args.cot_passed.exists()) else [],
-            cot_rejected=load_jsonl(args.cot_rejected) if (args.cot_rejected and args.cot_rejected.exists()) else [],
+            cot_passed=passed_rows,
+            cot_rejected=rejected_rows,
             v2_docs=load_jsonl(args.v2_packed_docs) if (args.v2_packed_docs and args.v2_packed_docs.exists()) else [],
             output_dir=args.output_dir,
             canary_metrics=(
@@ -569,6 +677,8 @@ def main(argv: list[str] | None = None) -> int:
             max_row_repeats=args.max_row_repeats,
             max_qa_prose_share=args.max_qa_prose_share,
             max_synth_image_share=args.max_synth_image_share,
+            excluded_runs=tuple(args.exclude_ood_runs),
+            dpo_aggregation_report=dpo_agg_report,
             seed=args.seed,
         )
     else:

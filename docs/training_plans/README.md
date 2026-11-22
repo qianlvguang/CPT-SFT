@@ -1,13 +1,14 @@
 # 领域知识、CPT 与 QA/CoT 训练方案总览
 
-围绕实际线上 IP 审核模板与 **AutoVision 8×B300（`sm_103`）Qwen3.5-27B** 战役，仓库已重构为 **同源资产驱动的三档递进架构**：
-- **Flash**：去冗余三步骨干（Step 1 数据准备 CoT v0.4 + 生图 v2 + V1~V4 → Step 2 单阶段 Instruct-Aware WSD Mid-Training 30/35/15/20 混合 → Step 3 单轮双模统一 SFT 7:3 Think-ON/Clean-Direct）；
-- **Lite**：Flash 同源 4 桶整家族按比例分层切片（默认 `15%`、`val0`），修正 B300 batch（`MBS=1, GBS=4, MAX_LENGTH=8192` → 100~150 steps 彻底告别 7-step 崩溃）；
-- **Pro**：与 Flash **完全共用同一套原始/基础产线数据**，通过 4 项程序化增强（密度/长尾精炼 + 跨模态锚点对齐 + 双模 Canary/WiSE-FT `0.8*CPT+0.2*Base` + Think-ON→OFF OPD 蒸馏）+ 多轮单调台账（`iteration_ledger.json`）拉升上限；历史 H200 / QSA 已归档至 [`archive/`](../../archive/README.md)。
+围绕实际线上 IP 审核模板、实盘资产账本与 **AutoVision 8×B300（`sm_103`）`Qwen3.5-27B` → `Qwen3.8-Flash-Next`** 演进，仓库现已升级为 **v3.0 模块化流水线与同源三档架构**（**现役主焦点为 Lite & Flash；DPO & OPD 收口至 Pro 后续线**）：
+- **v3.0 统筹方案**：[实盘资产对账、461 审核模板细粒度规则绑定、Assert×Datawheel 对齐与 Qwen3.8-Flash-Next 迁移总案](v3_audit_template_pipeline_plan.md)；
+- **Flash**：模板卫生清洗与 `rule_grounded_audit_sft` 三元组 + CoT v0.5/v0.4 + 生图 v2（T1 三路分流）+ V6→v11 线 B + 单阶段 WSD Mid-Training（`canonical/` 归并、30/35/15/20 混合、`<=25%` 合成图、`<=15%` QA 散文）→ 单轮双模统一 SFT；
+- **Lite**：Flash 同源 4 桶整家族按比例分层切片（默认 `15%`、`val0`），`MBS=1, GBS=4, MAX_LENGTH=8192` + 支持 `MODEL_FAMILY=qwen38_flash_next` 快速 LoRA 对照；
+- **Pro（DPO / OPD 延后收口）**：`50,669` 净学生 DPO 汇总（剔除 `sch_v04` / `trial100`）、4 项程序增强 + Think-ON→OFF OPD + 多轮 `iteration_ledger.json`（含 `fix_template_prompt_bug` 脏模版优先隔离）；历史 H200 / QSA 已归档至 [`archive/`](../../archive/README.md)。
 
 ![CPT-SFT Lite / Flash / Pro 全链路工作流程图](assets/cpt_sft_lite_flash_pro_workflow.png)
 
-- 三档工作流程总纲：[Lite、Flash 与 Pro 工作流程](online_ip_template_cpt.md)
+- 总案与工程手册：[**v3.0 模块化管线架构与操作指南**](v3_modular_pipeline_architecture.md)（含 [五层模块化架构图](assets/cpt_sft_v3_modular_pipeline.png)） · [v3.0 实盘对账与 461 模板总案](v3_audit_template_pipeline_plan.md) · [Lite、Flash 与 Pro 工作流程](online_ip_template_cpt.md)
 
 ```mermaid
 flowchart LR

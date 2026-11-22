@@ -6,7 +6,7 @@ at 3600x2280 resolution matching the warm cream/terracotta/sage/slate/amber/plum
 visual design of `docs/training_plans/flash/assets/b300_27b_cpt_sft_pipeline.png`.
 
 Requires Pillow (PIL). Run with an environment that provides Pillow, e.g.:
-  /Users/nitro/Documents/Coding/Datawheel/.venv/bin/python3 tools/render_workflow_diagram.py
+  python3 tools/render_workflow_diagram.py
 """
 from __future__ import annotations
 
@@ -176,70 +176,70 @@ class ColumnSpec:
 COLUMNS: list[ColumnSpec] = [
     ColumnSpec(
         num="I",
-        title="源资产与校准底盘",
-        tag="Lake+B300",
+        title="v3.0 实盘资产与双模型底盘",
+        tag="Pipeline+B300",
         subboxes=[
             SubBoxSpec(
-                title="现役原始资产总账 (三档同源共用)",
+                title="Canonical 统一归并 & 跨仓标准图对齐",
                 cards=[
                     CardSpec(
                         cid="A1",
                         theme="blue",
-                        title="KB 语料与实体图片库",
-                        badge="263万+8,692",
-                        code_line="kb/(362M) + entities(8,692) + v-bank",
+                        title="CPT 主池 + remaining 净增",
+                        badge="275k+47k",
+                        code_line="canonical_store() 锁 sch_v04 丢 trial100",
                         lines=[
-                            "chunk_kb/kb_gap/kb_sports 含西甲子展开",
-                            "v系263万张唯一实拍图 100% 落袋免验",
+                            "cpt_master 275k(186k族) + net 47k prose",
+                            "Assert(1,347)×Datawheel(1,031)->2,260标准图",
                         ],
                     ),
                     CardSpec(
                         cid="A2",
                         theme="blue",
-                        title="pt/ 58,092 + V1~V4",
-                        badge="五大源池",
-                        code_line="kb_mm 15k + v_mm 22k + sch 11.5k + ch2",
+                        title="Assert 三口径 & 104 补盲",
+                        badge="0合成入标",
+                        code_line="asset_aligner.py (只读 Datawheel×Assert)",
                         lines=[
-                            "Lite/Flash/Pro 完全共用同套原始底池",
-                            "V1~V4 去重进回放 · 4,715 条 v2 RAG 归档",
+                            "覆盖: map 23.74% / dedup 0.80% / vis 0.79%",
+                            "104跨仓补盲标歧义 · 对齐LogoDet/OpenLogo/ZACI",
                         ],
                     ),
                     CardSpec(
                         cid="A3",
                         theme="purple",
-                        title="qa_kb_raw 前置去重",
-                        badge="227k->147k",
-                        code_line="清理 80,594 重复 · 147,062 唯一 QA",
+                        title="461 模板清洗与 10 原型折叠",
+                        badge="v3模板真源",
+                        code_line="template_rule_registry.py + T1-T6 索引",
                         lines=[
-                            "synonsense(6)->synthesis · insufficient 19%",
-                            "独立 OOD 金标族零交叉 (eval_overlap=0)",
+                            "5类卫生剔除脏模版 · 多版本折唯一 family_id",
+                            "206k sft_mixed 分层预算采样 · 50k DPO延Pro",
                         ],
                     ),
                 ],
             ),
             SubBoxSpec(
-                title="8×B300 校准发射底盘 & 排险",
+                title="B300 四墙加固 & Qwen3.8-Flash-Next 就绪",
                 cards=[
                     CardSpec(
                         cid="A4",
                         theme="green",
-                        title="hw_b300.sh 校准配方",
-                        badge="8192 序列",
-                        code_line="TP4 DP2(禁TP8) · TE sm_103 + no fusion",
+                        title="4-Wall 稳训 & MTP 幂等嫁接",
+                        badge="share-1盘",
+                        code_line="graft_mtp_weights + hw_b300 (4-wall fix)",
                         lines=[
-                            "Lite: MBS1/GBS4 (32.8K/step 修 7-step)",
-                            "Flash/Pro: MBS2/GBS16 (131K/step 保8K文)",
+                            "算卡/盘量守卫 + epochs=1(非smoke) + limit=6",
+                            "27B TP4/8192 · 校验真safetensors绝不接空壳",
                         ],
                     ),
                     CardSpec(
                         cid="A5",
                         theme="amber",
-                        title="archive/ & 发射门禁",
-                        badge="默认dry-run",
-                        code_line="run_cpt_27b_b300.sh <lite|flash|pro>",
+                        title="Qwen3.8-Flash-Next 迁移",
+                        badge="PLE卸载",
+                        code_line="run_flash_next_b300.sh (LoRA-only/share-1)",
                         lines=[
-                            "旧 H200 / QSA 已归档 (9/9 回归完整保留)",
-                            "无 --launch 绝不执行 · 偏离预期步数停机",
+                            "180B/6B+51B PLE: TP2/EP4/ETP1/PP2 + CPU卸载",
+                            "recompute full · 100%复用 MS-SWIFT JSONL",
                         ],
                     ),
                 ],
@@ -248,59 +248,59 @@ COLUMNS: list[ColumnSpec] = [
     ),
     ColumnSpec(
         num="II",
-        title="CoT v0.4 知识内化",
-        tag="gen_cot",
+        title="规则绑定 & CoT v0.5",
+        tag="rule×cot",
         subboxes=[
             SubBoxSpec(
-                title="可变性二分与双轨八门",
+                title="打通 CPT 知识 ↔ 自审规则激活断裂",
                 cards=[
                     CardSpec(
                         cid="C1",
                         theme="purple",
-                        title="rule vs entity 二分",
-                        badge="核心改造",
-                        code_line="split_evidence_by_mutability() 去[Sx]",
+                        title="规则-本体二分与 v0.5 蒸馏",
+                        badge="核心改灶",
+                        code_line="qa_cot_bridge_v05.md + gen_cot(--template_rule)",
                         lines=[
-                            "可变规则/流程 -> user 给定规则 [R1..Rm]",
-                            "稳定实体/IP -> 剥离 user 经 reasoning 直出",
+                            "规则条款[R1..Rk]留user · 本体知识经推理直出",
+                            "禁止关键词抢答 · 强制按逻辑骨架+豁免求值",
                         ],
                     ),
                     CardSpec(
                         cid="C2",
                         theme="purple",
-                        title="v0.4 八道内化门控",
-                        badge="budget>=2048",
-                        code_line="qwen3.8-flash · verify_cot_v04_8gates",
+                        title="rule_grounded_audit_sft",
+                        badge="三元组配对",
+                        code_line="正例 + 单条款翻转负例 + Clean-Direct Twin",
                         lines=[
-                            "门2 零[Sx]/根据材料 · 门3 锚点覆盖 >=0.65",
-                            "门4 规则+实体同句否定辨析 · Smoke 60 人检",
+                            "同一模板族配正/翻转负例 · 防跳过条件误杀",
+                            "配合 enable_channel_loss 直加权规则服从",
                         ],
                     ),
                 ],
             ),
             SubBoxSpec(
-                title="Thinking-OFF 与 CPT 防护",
+                title="Thinking-OFF 与 CPT 散文去壳",
                 cards=[
                     CardSpec(
                         cid="C3",
                         theme="green",
-                        title="Clean Direct Twins",
-                        badge=">=80% 直答",
-                        code_line="qa_direct_clean_twins + 7:3 混配",
+                        title="Clean Direct Twins 防崩",
+                        badge=">=80%直答",
+                        code_line="qa_direct_clean_twins + 规则直答twin",
                         lines=[
-                            "通过 CoT 派生浓缩锚点直答，防关思考崩溃",
-                            "失败降级 <=20% 占直答，错迹存 DPO 负池",
+                            "通过 CoT 与规则三元组均配 Clean-Direct",
+                            "确保 Thinking=OFF 低延迟部署零规则崩塌",
                         ],
                     ),
                     CardSpec(
                         cid="C4",
                         theme="amber",
-                        title="CPT 百科散文净化",
-                        badge="零ChatML",
-                        code_line="sanitize_qa_for_cpt() -> midtrain_prose",
+                        title="CPT prose 去 JSON/ChatML",
+                        badge="零<think>",
+                        code_line="convert_cot_to_midtrain_prose() <=15%",
                         lines=[
-                            "进 CPT 前剥离 <think>/system/user 角色外壳",
-                            "QA 散文硬锁 <=15% 且零 SFT/eval 族泄漏",
+                            "剥离<think>/system/JSON壳转纯净百科散文",
+                            "联合排除 template/doc eval族 (overlap=0)",
                         ],
                     ),
                 ],
@@ -309,59 +309,59 @@ COLUMNS: list[ColumnSpec] = [
     ),
     ColumnSpec(
         num="III",
-        title="生图 v2 按域多图",
-        tag="image_v2",
+        title="生图 v2 & 线 B 编辑对",
+        tag="v2+v6_1",
         subboxes=[
             SubBoxSpec(
-                title="8,692 实体按域分区路由",
+                title="生图 v2 + T1 分流 (11,346 锁定)",
                 cards=[
                     CardSpec(
                         cid="V1",
                         theme="amber",
-                        title="停跑与节流减半",
-                        badge="8.7万->3万",
-                        code_line="logo(3426)+audit(423)+doc(43) -> 停",
+                        title="按域分区 + 外观专利/体育",
+                        badge="专利/西甲",
+                        code_line="design_patent_trade_dress + expanded sports",
                         lines=[
-                            "audit 用 263万 v-bank · move 抽象光效节流75%",
-                            "kb_sports 西甲式联赛->俱乐部->队徽球衣展开",
+                            "logo/audit 停 · flag 禁纯T2I · move 节流75%",
+                            "新增外观专利构件拆解与大学/联赛体育展开",
                         ],
                     ),
                     CardSpec(
                         cid="V2",
                         theme="green",
-                        title="I2I 保真 & Flag 红线",
-                        badge="禁纯T2I",
-                        code_line="dex(mm=T)->I2I · flag/geo->EditOnly",
+                        title="T1 三路分流 & 11.3k 锁池",
+                        badge="448/10/104",
+                        code_line="ingest_t1_triage_ledger() (+300 reject)",
                         lines=[
-                            "flag 无矢量底图标为 pending 禁纯 T2I",
-                            "brand 解剖特写上 VLM + OCR/条数计数校验",
+                            "faithful->正池 · derivative->ch_v2_deriv_pair",
+                            "reject->ch_v2_cf_pair · run1(11,346)消费锁死",
                         ],
                     ),
                 ],
             ),
             SubBoxSpec(
-                title="v1 回收与多图单 Doc 打包",
+                title="V6→v11 线 B 局部编辑对照 (批处理/分片)",
                 cards=[
                     CardSpec(
                         cid="V3",
                         theme="purple",
-                        title="gen_kb_v1 三路回收",
-                        badge="9,749张",
-                        code_line="recycle_gen_kb_v1() 三分处置",
+                        title="v6_1 免重推 + v7 去重 v3_t",
+                        badge="1.73M+2.44M",
+                        code_line="build_v6_edit_pairs.py (--num-shards)",
                         lines=[
-                            "干净 brand 晋升正池 · 畸变配原图 -> v1_neg",
-                            "其余冗余 audit 废片就地剪枝，零浪费",
+                            "v6_1(1,733,586行 98.3% ok)直喂 v11_frozen",
+                            "v7 剔 v5/v3_t 得净~2.44M · 断点流式批处理",
                         ],
                     ),
                     CardSpec(
                         cid="V4",
                         theme="blue",
-                        title="多图单 Doc + CF 负例",
+                        title="四类线 B CPT/SFT 对照对",
                         badge="repeat==1",
-                        code_line="Top 2~4 图 -> ch_v2_multi_img_doc",
+                        code_line="edit_cf + host隔离 + 规避CoT + 图题冲突SFT",
                         lines=[
-                            "禁止 1 doc 拆 10 行 (doc_text_repeat==1)",
-                            "未过 OCR/计数错图配对转 ch_v2_cf_pair 负例",
+                            "ch_v6_edit_cf_pair 局部置换保主体几何/背景",
+                            "SFT 专项直击涂抹打码规避与标题无标误杀",
                         ],
                     ),
                 ],
@@ -370,59 +370,59 @@ COLUMNS: list[ColumnSpec] = [
     ),
     ColumnSpec(
         num="IV",
-        title="Phase B · Flash 骨干",
-        tag="run_flash",
+        title="Phase B · Flash 现役主力",
+        tag="orchestrator",
         subboxes=[
             SubBoxSpec(
-                title="单阶段 WSD Mid-Training (30/35/15/20)",
+                title="orchestrator.py + Single-Stage WSD",
                 cards=[
                     CardSpec(
                         cid="F1",
                         theme="blue",
-                        title="去冗余统一建包",
-                        badge="8K+2x限",
-                        code_line="build_mm_wiki_cpt.py --mode midtrain",
+                        title="统一流式建包与防重入账本",
+                        badge="8K+consumed",
+                        code_line="build_mm_wiki_cpt --consumed-batch-ledger",
                         lines=[
-                            "30%域KB多图 + 35%实拍 + 15%CF + 20%散文",
-                            "合成图<=25% · 零raw <think> · 零家族泄漏",
+                            "30%KB多图 + 35%实拍 + 15%CF + 20%散文",
+                            "自动拦截 sch_v04 · 已消费83k去重 · 合成<=25%",
                         ],
                     ),
                     CardSpec(
                         cid="F2",
                         theme="terracotta",
-                        title="单阶段 WSD 训演",
-                        badge="MBS2/GBS16",
-                        code_line="run_cpt_27b_b300.sh flash (WSD 8e-6)",
+                        title="双模型 Flash WSD 中训",
+                        badge="27B / FN",
+                        code_line="MODEL_FAMILY=qwen35_27b | qwen38_flash_next",
                         lines=[
-                            "砍掉两阶段断点与独立风格 SFT，单程收敛",
-                            "swift export --to_hf 输出统一 BF16 底座",
+                            "27B: full/lora WSD 8e-6 (MBS2/GBS16/8192)",
+                            "Flash-Next: LoRA+PLE卸载+TP2/EP4/PP2 走share-1",
                         ],
                     ),
                 ],
             ),
             SubBoxSpec(
-                title="单轮双模 SFT & 验收",
+                title="单轮双模 SFT + 模板规则注入",
                 cards=[
                     CardSpec(
                         cid="F3",
                         theme="terracotta",
-                        title="V1~V4 + 7:3 统一 SFT",
-                        badge="单轮收敛",
-                        code_line="refactor_v1_v4 + megatron sft (8192)",
+                        title="V1~V4 + 规则三元组 + budget",
+                        badge="规则+编辑",
+                        code_line="refactor_v1_v4 --sft-mixed-budget --tpl-excl",
                         lines=[
-                            "Think-ON(70%) + Clean Direct Twins(30%)",
-                            "砍掉独立风格 SFT 与 Teacher DPO 防冲突",
+                            "Think-ON/Direct + rule_grounded_audit_sft 混训",
+                            "分层控 206k sft_mixed 预算防文本压垮视觉通道",
                         ],
                     ),
                     CardSpec(
                         cid="F4",
                         theme="green",
-                        title="双模上线验收门",
-                        badge="ON / OFF",
-                        code_line="enable_thinking=true & false 双测",
+                        title="双模验收 & 就绪评估门",
+                        badge="model_prof",
+                        code_line="check_migration_readiness() + ON/OFF 双测",
                         lines=[
-                            "同时验证带思考高精度与免思考低延迟零崩",
-                            "通过后冻结为 Lite 对照与 Pro 增强基线",
+                            "Think-ON 高精 + OFF 规则零回退 + 异模板零漏",
+                            "验证通过即可凭同套 JSONL 迁移 Flash-Next",
                         ],
                     ),
                 ],
@@ -431,59 +431,59 @@ COLUMNS: list[ColumnSpec] = [
     ),
     ColumnSpec(
         num="V",
-        title="Phase A · Lite 切片",
+        title="Phase A · Lite 高性价比切片",
         tag="training/lite",
         subboxes=[
             SubBoxSpec(
-                title="同源按比例切片 (告别 7-step)",
+                title="同源 15% 整家族切片 (支持双模型)",
                 cards=[
                     CardSpec(
                         cid="L1",
                         theme="amber",
-                        title="7-step 崩溃根因修复",
-                        badge="MBS1/GBS4",
-                        code_line="slice_flash_to_lite.py --ratio 0.15",
+                        title="4-wall 过关重发 SFT",
+                        badge="ckpt-2257",
+                        code_line="lite CPT(83,618) -> 49,036/2,578 OOD SFT",
                         lines=[
-                            "旧95% sch仅150tok/行，524K/step 7步刷完",
-                            "现切Flash 15%，32.8K/step->100~150步",
+                            "MBS1/GBS4 8192 修 7-step · 4-wall 全量合入",
+                            "待清理 ckpt-2200/2240(810G) 释放 notebook 盘",
                         ],
                     ),
                     CardSpec(
                         cid="L2",
                         theme="blue",
-                        title="val0 整家族零分裂",
-                        badge="compat链",
-                        code_line="bundle_lite/lite_train.jsonl (val0)",
+                        title="val0 整家族无分裂切片",
+                        badge="15%比例",
+                        code_line="slice_flash_to_lite.py --ratio 0.15",
                         lines=[
-                            "维持 30/35/15/20 与合成/QA 散文比例上限",
-                            "兼容 LITE_MODE=sch_legacy 历史脚本回退",
+                            "完整继承 Flash 四桶、T1/V6 与 规则三元组配比",
+                            "快速小成本验证新模板规则三元组增益再扩 Flash",
                         ],
                     ),
                 ],
             ),
             SubBoxSpec(
-                title="快速对照与双模保留门",
+                title="27B vs Flash-Next 快速对照验证",
                 cards=[
                     CardSpec(
                         cid="L3",
                         theme="terracotta",
-                        title="Lite 校准短跑 + OOD",
-                        badge="8e-6 恒定",
-                        code_line="run_cpt_27b_b300.sh lite -> Arm A/B",
+                        title="Lite 双臂对照 & FN 探路",
+                        badge="8e-6 / LoRA",
+                        code_line="run_lite_pipeline.sh (MODEL_FAMILY可切)",
                         lines=[
-                            "SAVE_STEPS=40 留档，2ep constant 8e-6",
-                            "CPT+OOD vs Base+OOD 隔离纯增益对照",
+                            "CPT+OOD vs Base+OOD 严格隔离规则与本体增益",
+                            "可切 Flash-Next LoRA 先行低本跑通 TP2/EP4 链路",
                         ],
                     ),
                     CardSpec(
                         cid="L4",
                         theme="green",
-                        title="步数与防崩预警门",
-                        badge="<60步警",
-                        code_line="projected_steps + Think-ON/OFF 双检",
+                        title="小步长增益放行门",
+                        badge="Think ON/OFF",
+                        code_line="projected_steps>=60 + 规则激活率对比",
                         lines=[
-                            "投影步数 <60 自动预警调小 GBS 或扩比例",
-                            "确认净增益且无 Think-OFF 崩塌放行 Flash",
+                            "确认 Lite 小范围净增益 + Thinking-OFF 规则稳定",
+                            "未见退化即放行全量 Flash 与 Flash-Next 迁徙",
                         ],
                     ),
                 ],
@@ -492,21 +492,21 @@ COLUMNS: list[ColumnSpec] = [
     ),
     ColumnSpec(
         num="VI",
-        title="Phase C · Pro 演化",
-        tag="training/pro",
+        title="Phase C · Pro (DPO/OPD 收口)",
+        tag="pro_deferred",
         subboxes=[
             SubBoxSpec(
-                title="同源 4 项程序增强 (零新原始数据)",
+                title="DPO/OPD 延后至 Pro · 先治脏模板",
                 cards=[
                     CardSpec(
                         cid="P1",
                         theme="purple",
-                        title="密度筛选 + 跨模态对齐",
-                        badge="enhance",
+                        title="跨模态对齐 & 密度筛选",
+                        badge="同源增强",
                         code_line="curate_high_value + alignment_audit",
                         lines=[
-                            "提权长尾未闭合/多图CF，裁剪低质水词行",
-                            "关联 v2 多图与 CoT v0.4 实体家族锚点",
+                            "复用 Flash 原始池提权长尾未闭合与多图 CF 对",
+                            "强绑定视觉多图与 CoT v0.5 规则-实体家族锚点",
                         ],
                     ),
                     CardSpec(
@@ -516,46 +516,46 @@ COLUMNS: list[ColumnSpec] = [
                         badge="0.8C+0.2B",
                         code_line="evaluate_canary_and_wise_ft() 6e-6",
                         lines=[
-                            "通用掉>2pp 自动生成 0.8*CPT+0.2*Base",
-                            "Think-OFF 掉>2pp 或差值>8pp 触 OPD 蒸馏",
+                            "通用掉>2pp 自动 0.8*CPT+0.2*Base 融合兜底",
+                            "Think-OFF 退化超阈值时触发后续 Pro OPD 蒸馏",
                         ],
                     ),
                     CardSpec(
                         cid="P3",
                         theme="purple",
-                        title="学生DPO + OPD 蒸馏",
-                        badge="非Teacher",
-                        code_line="pro_dpo_kto_pairs + pro_opd_bsd_seeds",
+                        title="50k 学生 DPO + OPD 延后",
+                        badge="Pro后续线",
+                        code_line="aggregate_dpo_rejected (6 runs->50,669)",
                         lines=[
-                            "CoT 废迹转学生 DPO/KTO + Datawheel 补采",
-                            "OPD Think-ON->OFF 蒸馏拉齐免思考性能",
+                            "剔 sch_v04(1,191) 与 trial100(53) 得 50,669 对",
+                            "orchestrator 默认标 deferred_to_pro_line 不抢跑",
                         ],
                     ),
                 ],
             ),
             SubBoxSpec(
-                title="多轮错例闭环与单调账本",
+                title="脏模版隔离 & 多轮错例单调台账",
                 cards=[
                     CardSpec(
                         cid="P4",
                         theme="amber",
-                        title="error_cluster_miner",
+                        title="错例集群 & 脏模版优先处方",
                         badge="不动权重先",
-                        code_line="missing_index/mapping_drift -> 补索引",
+                        code_line="error_cluster_miner --template-quarantine",
                         lines=[
-                            "50%新核验缺口 + 30%已验收 + 20%V回放 5e-6",
-                            "固定权重先验索引与路由，仅混淆类动权重",
+                            "命中粘贴Bug/坏JSON 直接开 fix_template_prompt_bug",
+                            "先修模版/索引验证零权重代价，真混淆再进 50/30/20",
                         ],
                     ),
                     CardSpec(
                         cid="P5",
                         theme="green",
-                        title="多轮单调账本",
+                        title="多轮折叠族单调台账",
                         badge="sft_overlap=0",
-                        code_line="iteration_ledger.json (--prev-ledger)",
+                        code_line="iteration_ledger.json (--template-family-map)",
                         lines=[
-                            "跨 round_id 累计已用 doc/template 家族",
-                            "全周期断言评测与异模板 SFT 绝对零泄漏",
+                            "多版本变体按 canonical family_id 跨轮单调累计",
+                            "严守各轮评测与 SFT 绝对零族重叠 (overlap=0)",
                         ],
                     ),
                 ],
@@ -693,10 +693,10 @@ def render_diagram(output_path: Path) -> None:
     draw = ImageDraw.Draw(img)
 
     # 1. Header Banner
-    title = "8×B300 Qwen3.5-27B 同源 Lite / Flash / Pro + CoT v0.4 & 生图 v2 架构图"
+    title = "8×B300 CPT-SFT v3.0：实盘归并、规则三元组、Assert×Datawheel & Flash-Next 就绪架构"
     subtitle = (
-        "AutoVision 8×B300 (8192) · Flash 3步骨干 (30/35/15/20, QA散文<=15%, 合成图<=25%) · "
-        "Lite 15%切片 (MBS1/GBS4 修7-step) · Pro 同源4增强 + Think-OFF OPD蒸馏"
+        "Lite & Flash 现役主力 (DPO/OPD 收口于 Pro) · canonical/ 流式合池 · 461 审核模板 × CoT v0.5 × 线 B · "
+        "Qwen3.5-27B → Qwen3.8-Flash-Next (TP2/EP4/PP2 + PLE卸载 + share-1)"
     )
     draw.text((46, 30), title, font=fonts["title"], fill=INK_MAIN)
     draw.text((48, 84), subtitle, font=fonts["subtitle"], fill=INK_SUB)
@@ -990,13 +990,13 @@ def render_diagram(output_path: Path) -> None:
         [right_mid("C3", 10), (g23 + 12, right_mid("C3", 10)[1]), (g23 + 12, bot_rail_0), (g34 - 6, bot_rail_0), (g34 - 6, left_mid("F3")[1]), left_mid("F3")],
         color=THEMES["green"]["bar"],
         end_dir="right",
-        label="Clean Direct Twins -> 统一 SFT",
+        label="规则三元组 + Clean Direct → 统一 SFT",
         label_pos=((g23 + g34) // 2 + 12, bot_rail_0),
         font=fonts["edge_label"],
         dashed=True,
     )
 
-    # Bottom rail 1: A2 (pt 58k + v-bank) -> F2 cleanly below bot_rail_0
+    # Bottom rail 1: A2 -> F2 cleanly below bot_rail_0
     draw_orth_connector(
         draw,
         [
@@ -1009,7 +1009,7 @@ def render_diagram(output_path: Path) -> None:
         ],
         color=THEMES["blue"]["bar"],
         end_dir="right",
-        label="同源 pt 58k + 263万 v-bank → Flash WSD",
+        label="canonical/ 275k + 47k net → 27B / Flash-Next",
         label_pos=((g12 + g34) // 2 - 200, bot_rail_1),
         font=fonts["edge_label"],
         dashed=True,
@@ -1076,7 +1076,7 @@ def render_diagram(output_path: Path) -> None:
         dashed=True,
     )
 
-    footer_text = "CPT-SFT v2.0 · Single-Source Lite (15%) / Flash (3-Step) / Pro (4-Upgrade + Ledger) · CoT v0.4 & ImageGen v2 · 2026-11-19"
+    footer_text = "CPT-SFT v3.0 · Lite/Flash Active (DPO/OPD -> Pro) · Canonical Pipeline + Assert x Datawheel + 461 Templates -> Qwen3.8-Flash-Next Ready · 2026-11-22"
     draw.text((46, HEIGHT - 32), footer_text, font=fonts["col_tag"], fill=INK_MUTED)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)

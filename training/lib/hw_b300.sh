@@ -35,9 +35,65 @@ validate_b300_27b_tp_gqa() {
   fi
 }
 
+count_visible_gpus() {
+  local devs="${1:-${CUDA_VISIBLE_DEVICES:-}}"
+  if [[ -n "$devs" ]]; then
+    local IFS=','
+    local -a arr=($devs)
+    local cnt=0
+    for item in "${arr[@]}"; do
+      [[ -n "${item// /}" ]] && cnt=$((cnt + 1))
+    done
+    if (( cnt > 0 )); then
+      printf '%d\n' "$cnt"
+      return 0
+    fi
+  fi
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    local n
+    n="$(nvidia-smi -L 2>/dev/null | wc -l | tr -d ' ')"
+    if [[ "$n" =~ ^[1-9][0-9]*$ ]]; then
+      printf '%d\n' "$n"
+      return 0
+    fi
+  fi
+  printf '%d\n' "$DEF_NPROC_PER_NODE"
+}
+
+check_disk_headroom_gb() {
+  local target_path="${1:?target_path required}"
+  local min_free_gb="${2:-250}"
+  local probe_dir="$target_path"
+  while [[ ! -d "$probe_dir" && "$probe_dir" != "/" && "$probe_dir" != "." ]]; do
+    probe_dir="$(dirname "$probe_dir")"
+  done
+  [[ -d "$probe_dir" ]] || probe_dir="."
+  local avail_kb
+  avail_kb="$(df -Pk "$probe_dir" 2>/dev/null | awk 'NR==2 {print $4}')"
+  if ! [[ "$avail_kb" =~ ^[0-9]+$ ]]; then
+    return 0
+  fi
+  local avail_gb=$((avail_kb / 1024 / 1024))
+  if (( avail_gb < min_free_gb )); then
+    echo "[ERROR] Insufficient free disk under ${probe_dir}: ${avail_gb} GiB available < ${min_free_gb} GiB required (consider --storage-tier share1)." >&2
+    return 2
+  fi
+  return 0
+}
+
+has_hf_safetensors_dump() {
+  local model_dir="${1:?model_dir required}"
+  [[ -f "${model_dir}/config.json" ]] || return 1
+  local st_count
+  st_count="$(find "$model_dir" -maxdepth 2 -type f -name '*.safetensors' -size +0c 2>/dev/null | wc -l | tr -d ' ')"
+  [[ "$st_count" =~ ^[1-9][0-9]*$ ]]
+}
+
 export_b300_runtime_env() {
   export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-$DEF_CUDA_VISIBLE_DEVICES}"
-  export NPROC_PER_NODE="${NPROC_PER_NODE:-$DEF_NPROC_PER_NODE}"
+  local auto_nproc
+  auto_nproc="$(count_visible_gpus "$CUDA_VISIBLE_DEVICES")"
+  export NPROC_PER_NODE="${NPROC_PER_NODE:-$auto_nproc}"
   export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
   export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-1}"
   export IMAGE_MAX_TOKEN_NUM="${IMAGE_MAX_TOKEN_NUM:-$DEF_IMAGE_MAX_TOKEN_NUM}"
