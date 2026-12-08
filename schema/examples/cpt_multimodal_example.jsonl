@@ -1,0 +1,2 @@
+{"sample_id": "cpt_mm_001", "group_id": "entity_gamma", "channel": "knowledge_mm", "images": ["images/entity_gamma_front.png"], "messages": [{"role": "assistant", "content": "<image>\n图示商品正面中央印有红白蓝三色盾形徽章图案，徽章内部包含金色星形元素。"}]}
+{"sample_id": "cpt_mm_002", "group_id": "entity_delta", "channel": "knowledge_mm", "images": ["images/entity_delta_ref.png", "images/entity_delta_product.jpg"], "messages": [{"role": "assistant", "content": "图1：<image>\n图2：<image>\n图1为标准参考图形标识，图2展示了该标识在黑色棉质卫衣左胸位置的实际印制效果。"}]}

@@ -1,0 +1,2 @@
+{"sample_id": "cpt_txt_001", "group_id": "entity_alpha", "channel": "knowledge_text", "messages": [{"role": "assistant", "content": "某经典品牌徽标由对称交错的双环几何结构构成，常用于皮具五金件与包袋正面装饰。"}]}
+{"sample_id": "cpt_txt_002", "group_id": "entity_beta", "channel": "knowledge_text", "messages": [{"role": "assistant", "content": "在商品合规审核中，兼容配件描述（如适用于某型号设备的保护壳）若未在商品本体表面印制权利方商标图形，通常属于描述性指示而非商标侵权。"}]}

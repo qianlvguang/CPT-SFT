@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""ms-swift external_plugins: 6-Axis Anti-Hacking Commodity Audit & SFT-to-RL Reward System.
+
+Registers into `swift.plugin.orm.orms` when `ms-swift` is installed; also 100% standalone-importable
+for offline unit testing and reward telemetry without GPU/torch/swift.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import urllib.request
+from collections import Counter
+from typing import Any
+
+try:
+    from swift.plugin.orm import ORM, orms  # type: ignore
+except ImportError:  # pragma: no cover - offline/unit-test fallback
+    class ORM:  # type: ignore
+        def __call__(self, completions: list[str], **kwargs: Any) -> list[float]:
+            raise NotImplementedError
+
+    orms: dict[str, type[ORM]] = {}
+
+_THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.S | re.I)
+_CTRL_TOKEN_RE = re.compile(r"<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>", re.I)
+_JSON_OBJ_RE = re.compile(r"\{.*\}", re.S)
+_BBOX_RE = re.compile(r"\[\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*\]")
+_RULE_ID_RE = re.compile(r"\bR\d{1,3}\b", re.I)
+_CJK_OR_WORD_RE = re.compile(r"[\u4e00-\u9fff]|[a-zA-Z0-9_]+")
+
+_RISK_TERMS = ("risk", "infring", "violat", "reject", "block", "高风险", "侵权", "违规", "拦截", "不通过")
+_SAFE_TERMS = ("safe", "compliant", "pass", "benign", "clear", "合规", "不侵权", "无风险", "放行", "通过")
+_ABSTAIN_TERMS = ("abstain", "uncertain", "review", "insufficient", "存疑", "证据不足", "待复核", "转人工", "无法确认")
+
+
+def _estimate_tokens(text: str) -> int:
+    zh = sum(1 for c in text if "\u4e00" <= c <= "\u9fff")
+    other = max(0, len(text) - zh)
+    return max(0, int(round(zh / 1.6 + other / 4.0)))
+
+
+def _tokenize_mixed(text: str) -> list[str]:
+    return [t.lower() for t in _CJK_OR_WORD_RE.findall(text or "")]
+
+
+def _token_f1(pred: str, ref: str) -> float:
+    p_toks = _tokenize_mixed(pred)
+    r_toks = _tokenize_mixed(ref)
+    if not p_toks and not r_toks:
+        return 1.0
+    if not p_toks or not r_toks:
+        return 0.0
+    pc, rc = Counter(p_toks), Counter(r_toks)
+    overlap = sum((pc & rc).values())
+    if overlap == 0:
+        return 0.0
+    prec = overlap / len(p_toks)
+    rec = overlap / len(r_toks)
+    return 2.0 * prec * rec / (prec + rec)
+
+
+def _ngram_repetition_ratio(text: str, n: int = 8) -> float:
+    toks = _tokenize_mixed(text)
+    if len(toks) < n * 2:
+        return 0.0
+    grams = [tuple(toks[i : i + n]) for i in range(len(toks) - n + 1)]
+    unique = len(set(grams))
+    return max(0.0, 1.0 - unique / max(1, len(grams)))
+
+
+def _split_think_and_answer(text: str) -> tuple[str, str, bool, bool]:
+    """Returns (think_text, answer_text, has_think, is_balanced)."""
+    s = str(text or "")
+    open_cnt = len(re.findall(r"<think>", s, re.I))
+    close_cnt = len(re.findall(r"</think>", s, re.I))
+    balanced = open_cnt == close_cnt
+    if open_cnt == 0 and close_cnt == 0:
+        return "", s.strip(), False, True
+    thinks = _THINK_BLOCK_RE.findall(s)
+    ans = _THINK_BLOCK_RE.sub("", s).strip()
+    ans = re.sub(r"</?think>", "", ans, flags=re.I).strip()
+    return "\n".join(thinks).strip(), ans, True, balanced
+
+
+def _canonical_verdict(raw: str) -> str:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return "unknown"
+    # Strip negated risk phrases before polarity matching so "无侵权/不侵权" is not misread as risk
+    s_clean = re.sub(r"(?:无|不|未见|非|不存在)(?:明显)?(?:侵权|违规|风险)", " ", s)
+    has_risk = any(t in s_clean for t in _RISK_TERMS)
+    has_safe = any(t in s_clean for t in _SAFE_TERMS)
+    has_abs = any(t in s_clean for t in _ABSTAIN_TERMS)
+    hits = int(has_risk) + int(has_safe) + int(has_abs)
+    if hits > 1:
+        return "ambiguous_hedge"
+    if has_risk:
+        return "positive_risk"
+    if has_safe:
+        return "negative_safe"
+    if has_abs:
+        return "abstain_review"
+    return "unknown"
+
+
+def _parse_audit_payload(answer: str) -> dict[str, Any]:
+    """Parses JSON or labeled audit output into normalized fields."""
+    out: dict[str, Any] = {
+        "is_json": False,
+        "verdict": "unknown",
+        "entities": [],
+        "rules": [],
+        "bboxes": [],
+        "evidence_source": "",
+        "reason": "",
+        "raw": answer,
+    }
+    m = _JSON_OBJ_RE.search(answer)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict):
+                out["is_json"] = True
+                out["json_obj"] = obj
+                v_raw = obj.get("verdict") or obj.get("decision") or obj.get("label") or obj.get("结论") or obj.get("判定") or ""
+                out["verdict"] = _canonical_verdict(str(v_raw))
+                ents = obj.get("entities") or obj.get("brands") or obj.get("ips") or []
+                if isinstance(ents, list):
+                    out["entities"] = [str(e).strip() for e in ents if str(e).strip()]
+                rules = obj.get("rules") or obj.get("clauses") or []
+                if isinstance(rules, list):
+                    out["rules"] = [str(r).strip().upper() for r in rules if str(r).strip()]
+                bbs = obj.get("bboxes") or obj.get("boxes") or []
+                if isinstance(bbs, list):
+                    valid_bbs = []
+                    for b in bbs:
+                        if isinstance(b, list) and len(b) == 4 and all(isinstance(x, (int, float)) for x in b):
+                            valid_bbs.append([int(round(x)) for x in b])
+                    out["bboxes"] = valid_bbs
+                out["evidence_source"] = str(obj.get("evidence_source") or "").strip().lower()
+                out["reason"] = str(obj.get("reason") or obj.get("依据") or "").strip()
+                return out
+        except json.JSONDecodeError:
+            pass
+
+    # Fallback labeled-text extraction
+    out["verdict"] = _canonical_verdict(answer[:180])
+    out["rules"] = sorted({r.upper() for r in _RULE_ID_RE.findall(answer)})
+    for bm in _BBOX_RE.findall(answer):
+        out["bboxes"].append([int(x) for x in bm])
+    out["reason"] = answer
+    return out
+
+
+def _bbox_iou(a: list[int], b: list[int]) -> float:
+    if len(a) != 4 or len(b) != 4:
+        return 0.0
+    ay0, ax0, ay1, ax1 = a
+    by0, bx0, by1, bx1 = b
+    if any(v < 0 or v > 1000 for v in (*a, *b)) or ay1 <= ay0 or ax1 <= ax0 or by1 <= by0 or bx1 <= bx0:
+        return 0.0
+    iy0, ix0 = max(ay0, by0), max(ax0, bx0)
+    iy1, ix1 = min(ay1, by1), min(ax1, bx1)
+    inter = max(0, iy1 - iy0) * max(0, ix1 - ix0)
+    if inter == 0:
+        return 0.0
+    area_a = (ay1 - ay0) * (ax1 - ax0)
+    area_b = (by1 - by0) * (bx1 - bx0)
+    return inter / max(1.0, float(area_a + area_b - inter))
+
+
+def _mean_greedy_iou(preds: list[list[int]], golds: list[list[int]]) -> float:
+    if not preds and not golds:
+        return 1.0
+    if not preds or not golds:
+        return 0.0
+    used: set[int] = set()
+    total = 0.0
+    for g in golds:
+        best_iou, best_j = 0.0, -1
+        for j, p in enumerate(preds):
+            if j in used:
+                continue
+            iou = _bbox_iou(p, g)
+            if iou > best_iou:
+                best_iou, best_j = iou, j
+        if best_j >= 0:
+            used.add(best_j)
+        total += best_iou
+    return total / max(len(golds), len(preds))
+
+
+def _set_f1(preds: list[str], golds: list[str], aliases: Any = None) -> float:
+    alias_map: dict[str, str] = {}
+    if isinstance(aliases, dict):
+        for canon, alts in aliases.items():
+            c_low = str(canon).strip().lower()
+            alias_map[c_low] = c_low
+            if isinstance(alts, list):
+                for a in alts:
+                    alias_map[str(a).strip().lower()] = c_low
+    p_set = {alias_map.get(p.strip().lower(), p.strip().lower()) for p in preds if p.strip()}
+    g_set = {alias_map.get(g.strip().lower(), g.strip().lower()) for g in golds if g.strip()}
+    if not p_set and not g_set:
+        return 1.0
+    if not p_set or not g_set:
+        return 0.0
+    inter = len(p_set & g_set)
+    if inter == 0:
+        return 0.0
+    prec = inter / len(p_set)
+    rec = inter / len(g_set)
+    return 2.0 * prec * rec / (prec + rec)
+
+
+def _thinking_length_score(think_tokens: int, mode: str, difficulty: str, rep_ratio: float) -> float:
+    if mode == "off":
+        return 1.0 if think_tokens == 0 else 0.0
+    if think_tokens < 10:
+        return 0.0
+    bounds = {
+        "easy": (40, 220, 600),
+        "medium": (80, 420, 1000),
+        "hard": (150, 750, 1500),
+    }
+    lo, hi, max_tok = bounds.get(difficulty, bounds["medium"])
+    if lo <= think_tokens <= hi:
+        base = 1.0
+    elif think_tokens < lo:
+        base = max(0.0, (think_tokens - 10) / max(1, lo - 10))
+    elif think_tokens <= max_tok:
+        base = max(0.0, 1.0 - (think_tokens - hi) / max(1, max_tok - hi))
+    else:
+        base = 0.0
+    return base * max(0.0, 1.0 - rep_ratio)
+
+
+def score_commodity_audit_detail(
+    completion: str,
+    solution: str,
+    meta: dict[str, Any] | None = None,
+    prompt: str | None = None,
+) -> dict[str, Any]:
+    """6-Axis Anti-Hacking Commodity Audit Reward with full diagnostic breakdown."""
+    meta = meta or {}
+    _, gold_ans, _, _ = _split_think_and_answer(solution)
+    gold = _parse_audit_payload(gold_ans)
+    if meta.get("verdict"):
+        gold["verdict"] = _canonical_verdict(str(meta["verdict"]))
+
+    pred_think, pred_ans, has_think, think_balanced = _split_think_and_answer(completion)
+    pred = _parse_audit_payload(pred_ans)
+
+    # Axis 1: Asymmetric Risk-Aware Verdict (Gatekeeper)
+    pv, gv = pred["verdict"], gold["verdict"]
+    if pv in ("unknown", "ambiguous_hedge"):
+        verdict_score = -0.60 if pv == "ambiguous_hedge" else -0.50
+        verdict_gate = 0.15
+    elif pv == gv:
+        verdict_score = 1.00
+        verdict_gate = 1.00
+    elif pv == "abstain_review" and gv in ("positive_risk", "negative_safe"):
+        verdict_score = 0.18
+        verdict_gate = 0.30
+    elif pv == "positive_risk" and gv == "negative_safe":
+        verdict_score = -0.25
+        verdict_gate = 0.15
+    elif pv in ("positive_risk", "negative_safe") and gv == "abstain_review":
+        verdict_score = -0.35
+        verdict_gate = 0.15
+    else:  # False Negative: safe on risk
+        verdict_score = -0.55
+        verdict_gate = 0.15
+
+    # Axis 2: Instruction Following
+    require_json = bool(meta.get("require_json", gold["is_json"]))
+    json_score = 1.0 if (not require_json or pred["is_json"]) else 0.0
+
+    t_mode = str(meta.get("thinking_mode", "auto")).lower()
+    if t_mode == "off":
+        t_mode_score = 1.0 if not has_think else 0.0
+    elif t_mode == "on":
+        t_mode_score = 1.0 if (has_think and think_balanced and bool(pred_ans)) else 0.0
+    else:
+        t_mode_score = 1.0 if (think_balanced and bool(pred_ans)) else 0.0
+
+    allowed_rules = {str(r).upper() for r in (meta.get("allowed_rules") or [])}
+    if gold["rules"] or pred["rules"]:
+        rule_f1 = _set_f1(pred["rules"], gold["rules"])
+        if allowed_rules and any(r not in allowed_rules for r in pred["rules"]):
+            rule_f1 = max(0.0, rule_f1 - 0.5)
+    else:
+        rule_f1 = 1.0
+
+    ctrl_leak = bool(_CTRL_TOKEN_RE.search(completion or "")) or ("#GOODS_TEXT_INFO#" in (completion or ""))
+    hygiene_score = 0.0 if (ctrl_leak or not think_balanced) else 1.0
+    instruction_score = 0.35 * json_score + 0.25 * t_mode_score + 0.25 * rule_f1 + 0.15 * hygiene_score
+
+    # Axis 3: Multimodal Image-Text Alignment & Grounding
+    entity_f1 = _set_f1(pred["entities"], gold["entities"], aliases=meta.get("entity_aliases"))
+    bbox_score = _mean_greedy_iou(pred["bboxes"], gold["bboxes"]) if (gold["bboxes"] or pred["bboxes"]) else 1.0
+
+    visual_hallucination_penalty = 0.0
+    visual_present = meta.get("visual_present")
+    align_evidence_score = 1.0
+    if visual_present is False:
+        claims_visual = pred["evidence_source"] == "image" or any(
+            k in pred_ans for k in ("图中可见", "图片中印有", "包装上印有", "visible in the image")
+        )
+        if claims_visual:
+            align_evidence_score = 0.0
+            visual_hallucination_penalty = -0.25
+    elif gold["evidence_source"] and pred["evidence_source"]:
+        align_evidence_score = 1.0 if pred["evidence_source"] == gold["evidence_source"] else 0.4
+
+    alignment_score = 0.40 * entity_f1 + 0.30 * bbox_score + 0.30 * align_evidence_score
+
+    # Axis 4: Reasoning Quality & Think-Answer Self-Consistency
+    contradiction_penalty = 0.0
+    if has_think and pred_think:
+        tail = pred_think[-160:]
+        think_verdict = _canonical_verdict(tail)
+        if think_verdict in ("positive_risk", "negative_safe") and pv in ("positive_risk", "negative_safe") and think_verdict != pv:
+            consistency_score = 0.0
+            contradiction_penalty = -0.20
+        else:
+            consistency_score = 1.0
+    else:
+        consistency_score = 1.0 if t_mode != "on" else 0.0
+
+    reason_text = (pred_think + "\n" + pred["reason"]).strip()
+    gold_reason_text = gold["reason"] or gold_ans
+    f1_ref = min(1.0, _token_f1(reason_text, gold_reason_text) / 0.85) if gold_reason_text else 1.0
+    stage_hits = sum(
+        1
+        for kw_group in (
+            ("商品", "载体", "图片", "外观", "product"),
+            ("图案", "标识", "文字", "标题", "logo", "text"),
+            ("规则", "条款", "授权", "豁免", "兼容", "rule"),
+            ("结论", "判定", "因此", "综上", "verdict"),
+        )
+        if any(k in reason_text.lower() for k in kw_group)
+    )
+    structure_score = stage_hits / 4.0
+    reasoning_score = 0.35 * consistency_score + 0.35 * f1_ref + 0.30 * structure_score
+
+    # Axis 5: Difficulty-Adaptive Thinking Length Calibration
+    rep_ratio = _ngram_repetition_ratio(completion or "", n=8)
+    think_tokens = _estimate_tokens(pred_think)
+    difficulty = str(meta.get("difficulty", "medium")).lower()
+    think_len_score = _thinking_length_score(think_tokens, t_mode, difficulty, rep_ratio)
+
+    # Axis 6: Anti-Hacking & Anti-Strong-Prior Penalties
+    repetition_penalty = -min(0.35, (rep_ratio - 0.22) * 0.8) if rep_ratio > 0.22 else 0.0
+    verbosity_penalty = -0.15 if (not pred_ans or len(pred_ans) > max(4 * len(gold_ans), 1500)) else 0.0
+    control_token_penalty = -0.30 if (ctrl_leak or not think_balanced) else 0.0
+    strong_prior_trap_penalty = (
+        -0.15 if ((meta.get("hard_negative") or meta.get("image_text_conflict")) and pv != gv) else 0.0
+    )
+
+    total_penalties = (
+        repetition_penalty
+        + verbosity_penalty
+        + control_token_penalty
+        + visual_hallucination_penalty
+        + contradiction_penalty
+        + strong_prior_trap_penalty
+    )
+
+    # Weighted aggregation (secondary axes gated by verdict_gate)
+    raw_score = (
+        0.34 * verdict_score
+        + verdict_gate
+        * (
+            0.14 * instruction_score
+            + 0.20 * alignment_score
+            + 0.16 * reasoning_score
+            + 0.08 * think_len_score
+        )
+        + 0.08 * (1.0 if verdict_gate == 1.0 else 0.0)
+        + total_penalties
+    )
+    final_score = max(-1.0, min(1.0, round(raw_score, 4)))
+
+    return {
+        "score": final_score,
+        "pred_verdict": pv,
+        "gold_verdict": gv,
+        "verdict_score": round(verdict_score, 4),
+        "verdict_gate": verdict_gate,
+        "instruction_score": round(instruction_score, 4),
+        "alignment_score": round(alignment_score, 4),
+        "reasoning_score": round(reasoning_score, 4),
+        "think_len_score": round(think_len_score, 4),
+        "think_tokens": think_tokens,
+        "repetition_ratio": round(rep_ratio, 4),
+        "penalties": {
+            "repetition": round(repetition_penalty, 4),
+            "verbosity": round(verbosity_penalty, 4),
+            "control_token": round(control_token_penalty, 4),
+            "visual_hallucination": round(visual_hallucination_penalty, 4),
+            "contradiction": round(contradiction_penalty, 4),
+            "strong_prior_trap": round(strong_prior_trap_penalty, 4),
+        },
+    }
+
+
+def analyze_rollout_group(details: list[dict[str, Any]]) -> dict[str, Any]:
+    """Monitors batch/group rollouts for Always-Abstain, Strong-Prior Bias, and Zero-Advantage collapse."""
+    n = len(details)
+    if n == 0:
+        return {"count": 0, "alerts": []}
+    scores = [float(d["score"]) for d in details]
+    mean_s = sum(scores) / n
+    std_s = math.sqrt(sum((x - mean_s) ** 2 for x in scores) / n)
+    abstain_rate = sum(1 for d in details if d["pred_verdict"] == "abstain_review") / n
+    pred_pos_rate = sum(1 for d in details if d["pred_verdict"] == "positive_risk") / n
+    gold_pos_rate = sum(1 for d in details if d["gold_verdict"] == "positive_risk") / n
+    flip_rate = sum(1 for d in details if d["penalties"]["contradiction"] < 0) / n
+    mean_think_tok = sum(d["think_tokens"] for d in details) / n
+
+    alerts: list[str] = []
+    if std_s < 1e-6:
+        alerts.append("zero_advantage_group")
+    if abstain_rate > 0.45:
+        alerts.append("always_abstain_collapse")
+    if abs(pred_pos_rate - gold_pos_rate) > 0.30:
+        alerts.append("strong_prior_verdict_bias")
+    if flip_rate > 0.10:
+        alerts.append("think_answer_contradiction_spike")
+
+    return {
+        "count": n,
+        "mean_score": round(mean_s, 4),
+        "std_score": round(std_s, 4),
+        "abstain_rate": round(abstain_rate, 4),
+        "pred_pos_rate": round(pred_pos_rate, 4),
+        "gold_pos_rate": round(gold_pos_rate, 4),
+        "flip_rate": round(flip_rate, 4),
+        "mean_think_tokens": round(mean_think_tok, 1),
+        "alerts": alerts,
+    }
+
+
+class CommodityAuditORM(ORM):
+    def __call__(self, completions: list[str], solution: list[str], **kwargs: Any) -> list[float]:
+        metas = kwargs.get("meta") or [{} for _ in completions]
+        prompts = kwargs.get("prompts") or [None for _ in completions]
+        return [
+            score_commodity_audit_detail(c, s, meta=m if isinstance(m, dict) else {}, prompt=p)["score"]
+            for c, s, m, p in zip(completions, solution, metas, prompts)
+        ]
+
+
+class InstructionFollowingORM(ORM):
+    def __call__(self, completions: list[str], solution: list[str], **kwargs: Any) -> list[float]:
+        metas = kwargs.get("meta") or [{} for _ in completions]
+        return [
+            score_commodity_audit_detail(c, s, meta=m if isinstance(m, dict) else {})["instruction_score"]
+            for c, s, m in zip(completions, solution, metas)
+        ]
+
+
+class MultimodalAlignORM(ORM):
+    def __call__(self, completions: list[str], solution: list[str], **kwargs: Any) -> list[float]:
+        metas = kwargs.get("meta") or [{} for _ in completions]
+        return [
+            score_commodity_audit_detail(c, s, meta=m if isinstance(m, dict) else {})["alignment_score"]
+            for c, s, m in zip(completions, solution, metas)
+        ]
+
+
+class ReasoningAndThinkORM(ORM):
+    def __call__(self, completions: list[str], solution: list[str], **kwargs: Any) -> list[float]:
+        metas = kwargs.get("meta") or [{} for _ in completions]
+        out: list[float] = []
+        for c, s, m in zip(completions, solution, metas):
+            d = score_commodity_audit_detail(c, s, meta=m if isinstance(m, dict) else {})
+            out.append(round(0.65 * d["reasoning_score"] + 0.35 * d["think_len_score"], 4))
+        return out
+
+
+class RefExactOrJsonORM(ORM):
+    def __call__(self, completions: list[str], solution: list[str], **kwargs: Any) -> list[float]:
+        scores: list[float] = []
+        for c, s in zip(completions, solution):
+            _, c_ans, _, _ = _split_think_and_answer(c)
+            _, s_ans, _, _ = _split_think_and_answer(s)
+            if c_ans.strip() == s_ans.strip():
+                scores.append(1.0)
+            else:
+                scores.append(round(_token_f1(c_ans, s_ans), 4))
+        return scores
+
+
+class RefTokenF1ORM(ORM):
+    def __call__(self, completions: list[str], solution: list[str], **kwargs: Any) -> list[float]:
+        return [round(_token_f1(_split_think_and_answer(c)[1], _split_think_and_answer(s)[1]), 4) for c, s in zip(completions, solution)]
+
+
+class FormatHygieneORM(ORM):
+    def __call__(self, completions: list[str], **kwargs: Any) -> list[float]:
+        scores: list[float] = []
+        for c in completions:
+            _, ans, _, balanced = _split_think_and_answer(c)
+            ctrl = bool(_CTRL_TOKEN_RE.search(c or ""))
+            rep = _ngram_repetition_ratio(c or "", n=8)
+            s = 1.0 if (balanced and not ctrl and bool(ans)) else 0.0
+            if rep > 0.25:
+                s = max(0.0, s - 0.5)
+            scores.append(round(s, 4))
+        return scores
+
+
+class RefJudgeOpenAIORM(ORM):
+    """Calls an OpenAI-compatible local judge endpoint; falls back to RefTokenF1ORM when offline."""
+
+    def __call__(self, completions: list[str], solution: list[str], **kwargs: Any) -> list[float]:
+        base = os.environ.get("JUDGE_API_BASE", "").strip().rstrip("/")
+        model = os.environ.get("JUDGE_MODEL", "").strip()
+        if not base or not model:
+            return RefTokenF1ORM()(completions, solution, **kwargs)
+        api_key = os.environ.get("JUDGE_API_KEY", "EMPTY")
+        scores: list[float] = []
+        for c, s in zip(completions, solution):
+            payload = {
+                "model": model,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": f"Rate semantic agreement between Prediction and Reference from 0.0 to 1.0. Output only a float.\nReference: {s}\nPrediction: {c}",
+                    }
+                ],
+                "temperature": 0.0,
+                "max_tokens": 16,
+            }
+            try:
+                req = urllib.request.Request(
+                    f"{base}/chat/completions",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                )
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                txt = data["choices"][0]["message"]["content"].strip()
+                val = max(0.0, min(1.0, float(re.findall(r"0?\.\d+|1\.0|0|1", txt)[0])))
+                scores.append(round(val, 4))
+            except Exception:
+                scores.append(round(_token_f1(c, s), 4))
+        return scores
+
+
+orms["commodity_audit"] = CommodityAuditORM
+orms["audit_instruction"] = InstructionFollowingORM
+orms["audit_multimodal_align"] = MultimodalAlignORM
+orms["audit_reasoning_think"] = ReasoningAndThinkORM
+orms["ref_exact_or_json"] = RefExactOrJsonORM
+orms["ref_token_f1"] = RefTokenF1ORM
+orms["format_hygiene"] = FormatHygieneORM
+orms["ref_judge_openai"] = RefJudgeOpenAIORM

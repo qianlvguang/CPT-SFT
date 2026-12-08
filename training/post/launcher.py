@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Unified Stage 2 Post-Training Launcher: switchable SFT <-> RL (GSPO / CHORD) on raw SFT data."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from training.common.profiles import resolve_model_profile, validate_topology_and_lora
+from training.post.sft_to_rl import convert_sft_jsonl_to_rl
+from training.post.validate_post_dataset import validate_post_jsonl
+
+
+def _parse_bool_override(val: str, default: bool) -> bool:
+    if val == "auto":
+        return default
+    return val.lower() == "true"
+
+
+def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
+    profile = resolve_model_profile(args.model_family)
+    gpus = int(args.gpus)
+    if gpus not in profile.topologies:
+        raise ValueError(f"Unsupported --gpus={gpus} for {profile.family_id}")
+    topo = profile.topologies[gpus]
+
+    preset_id = args.lora_preset or profile.default_post_lora_preset
+    if preset_id not in profile.post_lora_presets:
+        raise ValueError(f"Unknown post --lora-preset={preset_id!r}; expected {sorted(profile.post_lora_presets)}")
+    preset = profile.post_lora_presets[preset_id]
+
+    tp = args.tp if args.tp is not None else topo.tp
+    pp = args.pp if args.pp is not None else topo.pp
+    ep = args.ep if args.ep is not None else topo.ep
+    etp = args.etp if args.etp is not None else topo.etp
+    cp = args.cp if args.cp is not None else topo.cp
+    seq_parallel = _parse_bool_override(args.sequence_parallel, topo.sequence_parallel)
+    first_pp_layers = (
+        args.decoder_first_pipeline_num_layers
+        if args.decoder_first_pipeline_num_layers is not None
+        else topo.decoder_first_pipeline_num_layers
+    )
+    ple_offload = topo.ple_cpu_offload if args.ple_cpu_offload == "auto" else (args.ple_cpu_offload == "1")
+
+    if args.target_modules is not None:
+        target_modules = tuple(args.target_modules)
+        target_regex = None
+    elif args.target_regex is not None:
+        target_modules = ()
+        target_regex = args.target_regex
+    else:
+        target_modules = preset.target_modules
+        target_regex = preset.target_regex
+
+    is_rl = args.route in ("rl_gspo", "rl_chord")
+    warnings = validate_topology_and_lora(
+        profile,
+        gpus=gpus,
+        tp=tp,
+        pp=pp,
+        ep=ep,
+        etp=etp,
+        cp=cp,
+        sequence_parallel=seq_parallel,
+        decoder_first_pipeline_num_layers=first_pp_layers,
+        ple_cpu_offload=ple_offload,
+        target_modules=target_modules,
+        target_regex=target_regex,
+        optimizer=args.optimizer,
+        includes_router=preset.includes_router,
+        vllm_mode=args.vllm_mode if is_rl else None,
+    )
+
+    lora_rank = args.lora_rank if args.lora_rank is not None else preset.lora_rank
+    lora_alpha = args.lora_alpha if args.lora_alpha is not None else preset.lora_alpha
+    lora_dropout = args.lora_dropout if args.lora_dropout is not None else preset.lora_dropout
+    freeze_vit = _parse_bool_override(args.freeze_vit, preset.freeze_vit)
+    freeze_aligner = _parse_bool_override(args.freeze_aligner, preset.freeze_aligner)
+
+    default_lr = (preset.rl_lr or preset.lr) if is_rl else preset.lr
+    lr = args.lr if args.lr is not None else default_lr
+    mbs = args.mbs if args.mbs is not None else topo.micro_batch_size
+    gbs = args.gbs if args.gbs is not None else topo.global_batch_size
+
+    cuda_devs = args.cuda_visible_devices or ("0,1,2,3" if gpus == 4 else "0,1,2,3,4,5,6,7")
+    env: dict[str, str] = {
+        "CUDA_VISIBLE_DEVICES": cuda_devs,
+        "NPROC_PER_NODE": str(gpus),
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+        "IMAGE_MAX_TOKEN_NUM": "16384",
+        "VIDEO_MAX_TOKEN_NUM": "128",
+        "FPS_MAX_FRAMES": "16",
+    }
+    if profile.ple_params_b > 0:
+        env["PLE_CPU_OFFLOAD"] = "1" if ple_offload else "0"
+        env["NGRAM_EMBEDDING_CPU_OFFLOAD"] = "1" if ple_offload else "0"
+
+    subcmd = "rlhf" if is_rl else "sft"
+    dataset_inputs = list(args.rl_dataset or []) if (is_rl and args.rl_dataset) else list(args.sft_dataset or [])
+    if is_rl and args.sft_dataset and not args.rl_dataset:
+        rl_out = Path(args.output_dir) / "rl_converted_dataset.jsonl"
+        dataset_inputs = [str(rl_out)]
+
+    cmd: list[str] = [
+        "megatron", subcmd,
+        "--model", args.model,
+        "--dataset", *dataset_inputs,
+        "--output_dir", args.output_dir,
+        "--tuner_type", "lora",
+        "--torch_dtype", "bfloat16",
+        "--lora_rank", str(lora_rank),
+        "--lora_alpha", str(lora_alpha),
+        "--lora_dropout", str(lora_dropout),
+        "--merge_lora", "false",
+    ]
+    if target_modules:
+        cmd.extend(["--target_modules", *target_modules])
+    if target_regex:
+        cmd.extend(["--target_regex", target_regex])
+
+    cmd.extend([
+        "--freeze_llm", "false",
+        "--freeze_vit", "true" if freeze_vit else "false",
+        "--freeze_aligner", "true" if freeze_aligner else "false",
+        "--tensor_model_parallel_size", str(tp),
+        "--pipeline_model_parallel_size", str(pp),
+        "--context_parallel_size", str(cp),
+        "--sequence_parallel", "true" if seq_parallel else "false",
+        "--use_distributed_optimizer", "true",
+        "--recompute_granularity", topo.recompute_granularity,
+        "--attention_backend", "flash",
+        "--gradient_accumulation_fusion", "false",
+        "--max_length", str(args.max_length),
+        "--micro_batch_size", str(mbs),
+        "--global_batch_size", str(gbs),
+        "--optimizer", args.optimizer,
+        "--lr", f"{lr:g}",
+        "--save_safetensors", "true",
+        "--save_steps", str(1000000 if args.smoke else args.save_steps),
+        "--save_total_limit", str(args.save_total_limit),
+        "--logging_steps", str(args.logging_steps),
+    ])
+    if first_pp_layers is not None:
+        cmd.extend(["--decoder_first_pipeline_num_layers", str(first_pp_layers)])
+    if profile.num_experts > 0:
+        cmd.extend([
+            "--expert_model_parallel_size", str(ep),
+            "--expert_tensor_parallel_size", str(etp),
+            "--moe_permute_fusion", "true" if topo.moe_permute_fusion else "false",
+            "--moe_grouped_gemm", "true" if topo.moe_grouped_gemm else "false",
+            "--moe_shared_expert_overlap", "true" if topo.moe_shared_expert_overlap else "false",
+        ])
+
+    if is_rl:
+        plugin_path = str(REPO_ROOT / "training" / "post" / "reward_plugins.py")
+        cmd.extend([
+            "--rlhf_type", "grpo",
+            "--importance_sampling_level", "sequence",
+            "--external_plugins", plugin_path,
+            "--reward_funcs", *args.reward_funcs,
+            "--use_vllm", "true",
+            "--vllm_mode", args.vllm_mode,
+            "--num_generations", str(args.num_generations),
+            "--max_completion_length", str(args.max_completion_length),
+        ])
+        if args.vllm_mode == "server":
+            cmd.extend(["--vllm_server_port", str(args.vllm_server_port)])
+        if args.route == "rl_chord":
+            if not args.sft_dataset:
+                raise ValueError("--route rl_chord requires --sft-dataset for --chord_sft_dataset")
+            cmd.extend([
+                "--chord_sft_dataset", *args.sft_dataset,
+                "--chord_sft_per_device_train_batch_size", str(args.chord_sft_mbs),
+                "--chord_mu_peak", str(args.chord_mu_peak),
+                "--chord_mu_valley", str(args.chord_mu_valley),
+                "--chord_mu_decay_steps", str(args.chord_mu_decay_steps),
+                "--chord_enable_phi_function", "true",
+            ])
+
+    if args.smoke:
+        cmd.extend(["--train_iters", "10"])
+    else:
+        cmd.extend(["--num_train_epochs", str(args.epochs)])
+
+    merge_cmd: list[str] | None = None
+    if args.emit_merge_cmd and args.cpt_adapter and args.merged_model_dir:
+        merge_cmd = [
+            "swift", "export",
+            "--model", args.model,
+            "--adapters", args.cpt_adapter,
+            "--merge_lora", "true",
+            "--output_dir", args.merged_model_dir,
+        ]
+
+    if args.extra_args:
+        cmd.extend(args.extra_args)
+
+    return {
+        "route": args.route,
+        "model_family": profile.family_id,
+        "gpus": gpus,
+        "warnings": warnings,
+        "env": env,
+        "merge_cmd": merge_cmd,
+        "cmd": cmd,
+    }
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Stage 2 Post-Training Launcher (SFT | RL-GSPO | RL-CHORD)")
+    parser.add_argument("--route", required=True, choices=("sft", "rl_gspo", "rl_chord"))
+    parser.add_argument("--model-family", default="qwen35_27b")
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--sft-dataset", nargs="*", default=None)
+    parser.add_argument("--rl-dataset", nargs="*", default=None)
+    parser.add_argument("--output-dir", default="./output/post")
+    parser.add_argument("--gpus", type=int, default=8, choices=(4, 8))
+    parser.add_argument("--cuda-visible-devices", default=None)
+    parser.add_argument("--tp", type=int, default=None)
+    parser.add_argument("--pp", type=int, default=None)
+    parser.add_argument("--ep", type=int, default=None)
+    parser.add_argument("--etp", type=int, default=None)
+    parser.add_argument("--cp", type=int, default=None)
+    parser.add_argument("--sequence-parallel", default="auto", choices=("auto", "true", "false"))
+    parser.add_argument("--decoder-first-pipeline-num-layers", type=int, default=None)
+    parser.add_argument("--ple-cpu-offload", default="auto", choices=("auto", "0", "1"))
+    parser.add_argument("--lora-preset", default=None)
+    parser.add_argument("--lora-rank", type=int, default=None)
+    parser.add_argument("--lora-alpha", type=int, default=None)
+    parser.add_argument("--lora-dropout", type=float, default=None)
+    parser.add_argument("--target-modules", nargs="+", default=None)
+    parser.add_argument("--target-regex", default=None)
+    parser.add_argument("--freeze-vit", default="auto", choices=("auto", "true", "false"))
+    parser.add_argument("--freeze-aligner", default="auto", choices=("auto", "true", "false"))
+    parser.add_argument("--optimizer", default="adam", choices=("adam", "dist_muon"))
+    parser.add_argument("--mbs", type=int, default=None)
+    parser.add_argument("--gbs", type=int, default=None)
+    parser.add_argument("--max-length", type=int, default=8192)
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--save-steps", type=int, default=64)
+    parser.add_argument("--save-total-limit", type=int, default=4)
+    parser.add_argument("--logging-steps", type=int, default=5)
+    parser.add_argument("--vllm-mode", default="colocate", choices=("colocate", "server"))
+    parser.add_argument("--vllm-server-port", type=int, default=8000)
+    parser.add_argument("--num-generations", type=int, default=4)
+    parser.add_argument("--max-completion-length", type=int, default=1024)
+    parser.add_argument("--reward-funcs", nargs="+", default=["commodity_audit"])
+    parser.add_argument("--chord-sft-mbs", type=int, default=1)
+    parser.add_argument("--chord-mu-peak", type=float, default=0.5)
+    parser.add_argument("--chord-mu-valley", type=float, default=0.05)
+    parser.add_argument("--chord-mu-decay-steps", type=int, default=100)
+    parser.add_argument("--emit-merge-cmd", action="store_true")
+    parser.add_argument("--cpt-adapter", default="")
+    parser.add_argument("--merged-model-dir", default="")
+    parser.add_argument("--validate-data", action="store_true")
+    parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--print-plan", action="store_true")
+    parser.add_argument("--launch", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("extra_args", nargs=argparse.REMAINDER)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.extra_args and args.extra_args[0] == "--":
+        args.extra_args = args.extra_args[1:]
+    if not args.sft_dataset and not args.rl_dataset:
+        print("[ERROR] Provide --sft-dataset or --rl-dataset.", file=sys.stderr)
+        return 2
+
+    if args.validate_data:
+        if args.sft_dataset:
+            rep = validate_post_jsonl([Path(p) for p in args.sft_dataset], mode="sft")
+            if not rep["ok"]:
+                print(json.dumps(rep, ensure_ascii=False, indent=2), file=sys.stderr)
+                return 1
+        if args.rl_dataset:
+            rep = validate_post_jsonl([Path(p) for p in args.rl_dataset], mode="rl")
+            if not rep["ok"]:
+                print(json.dumps(rep, ensure_ascii=False, indent=2), file=sys.stderr)
+                return 1
+
+    plan = build_post_plan(args)
+    if args.route in ("rl_gspo", "rl_chord") and args.sft_dataset and not args.rl_dataset and (args.launch or args.validate_data):
+        convert_sft_jsonl_to_rl([Path(p) for p in args.sft_dataset], Path(args.output_dir) / "rl_converted_dataset.jsonl")
+
+    for w in plan["warnings"]:
+        print(f"[WARN] {w}", file=sys.stderr)
+
+    if args.print_plan:
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+    else:
+        if plan["merge_cmd"]:
+            print("# Prerequisite Merge:")
+            print(" ".join(shlex.quote(c) for c in plan["merge_cmd"]))
+        env_part = " ".join(f"{k}={shlex.quote(v)}" for k, v in plan["env"].items())
+        cmd_part = " ".join(shlex.quote(c) for c in plan["cmd"])
+        print(f"{env_part} {cmd_part}")
+
+    if args.launch and not args.dry_run and os.environ.get("DRY_RUN", "0") != "1":
+        if shutil.which("megatron") is None:
+            print("[ERROR] 'megatron' executable not found in PATH.", file=sys.stderr)
+            return 1
+        merged_env = os.environ.copy()
+        merged_env.update(plan["env"])
+        return subprocess.call(plan["cmd"], env=merged_env)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
