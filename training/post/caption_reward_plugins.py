@@ -3,22 +3,29 @@
 
 Designed for real online-distribution QA-Caption RL where each sample simultaneously
 outputs:
-  1) Whether the image contains a known IP/character (`has_ip` / `no_ip` / `uncertain`),
+  1) Whether the image contains a known IP/character (`has_ip` / `no_ip` / `uncertain` / `derivative_lookalike`),
   2) Matched IP/character entities (if any), and
   3) A fine-grained visual caption.
+
+Supports `thinking_style="sharp_critical"` (sharp, biting, evidence-backed `<think>`
+reasoning) while strictly enforcing objective, top-tier professional output in the
+final answer/caption.
 
 Standalone-importable without GPU/torch/ms-swift for offline unit testing and
 telemetry, and registers into `swift.plugin.orm.orms` when `ms-swift` is installed.
 """
 from __future__ import annotations
 
+import base64
 import json
 import math
+import mimetypes
 import os
 import re
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 try:
@@ -44,6 +51,8 @@ _NO_IP_PHRASES = (
     "不含ip",
     "不存在ip",
     "未见ip",
+    "无已知ip",
+    "没有已知ip",
     "无ip",
     "非已知ip",
     "非ip",
@@ -82,10 +91,119 @@ _UNCERTAIN_PHRASES = (
     "abstain",
     "unknown_ip",
 )
+_LOOKALIKE_PHRASES = (
+    "疑似二创",
+    "高相似二创",
+    "擦边近似",
+    "derivative_lookalike",
+    "lookalike",
+)
 _EMPTY_ENTITY_VALUES = {"", "无", "none", "null", "n/a", "na", "原创", "oc", "无ip", "未知"}
 
-_NEGATION_PREFIX_RE = re.compile(
-    r"(?:无|未见|没有|缺少|并非|不是|不含|不包含|不同于|区别于|非|不存在)\s*$"
+_CLAUSE_SPLIT_RE = re.compile(r"[，,。；;！？!?\n]+")
+_CONTRAST_PIVOT_RE = re.compile(r"(?:而是|反而是|实为|其实是|实际上是)")
+_CLAUSE_NEGATION_RE = re.compile(
+    r"(?:无|未见|没有|缺少|缺乏|并非|不是|并未|不含|不包含|不同于|区别于|非|不存在|不像|排除|仅.*相似)"
+)
+_THINK_CONCLUSION_CLAUSE_RE = re.compile(
+    r"(?:因此|所以|综上|结论|判定|实锤|铁证|直接毙掉|直接拦截)[^。\n]{0,60}",
+    re.I,
+)
+
+_CONCRETE_VISUAL_CUE_RE = re.compile(
+    r"(?:"
+    r"(?:银白|白|黑|金|紫|蓝|红|绿|粉|棕|灰|橙|黄|青|琥珀|翡翠|渐变|双色)[色底边发瞳眼眸衣裙袖]*"
+    r"|(?:精灵耳|尖耳|双马尾|单马尾|麻花辫|齐刘海|斜刘海|呆毛|兽耳|猫耳|狐耳)"
+    r"|(?:发饰|发冠|发卡|蝴蝶结|丝带|耳坠|耳环|胸针|徽章|纹样|蕾丝|斗篷|礼服|露肩|条纹|格纹)"
+    r"|(?:手办|手机壳|卫衣|T恤|抱枕|立牌|挂件|包装盒|吊牌|水印|角标|文字|字样|logo|徽标)"
+    r"|(?:立绘|插画|二创|同人|特写|半身|全身|正脸|侧脸|仰视|俯视)"
+    r")",
+    re.I,
+)
+
+_SHARP_CRITICAL_MARKERS = (
+    "别拿",
+    "少拿",
+    "硬套",
+    "碰瓷",
+    "瞎认",
+    "糊弄",
+    "漏洞百出",
+    "一眼假",
+    "扯淡",
+    "纯属",
+    "根本不是",
+    "根本没",
+    "差远了",
+    "站不住脚",
+    "毫不相干",
+    "忽悠",
+    "睁眼",
+    "直说",
+    "蒙混",
+    "说白了",
+    "明摆着",
+    "毫无依据",
+    "强行",
+    "实锤",
+    "铁证",
+    "一针见血",
+    "毫不留情",
+    "压根",
+    "哪来的",
+    "凭什么",
+    "犯懒",
+    "充数",
+    "露馅",
+    "破绽",
+    "毙掉",
+    "少装",
+    "别装",
+    "洗不动",
+    "毫无说服力",
+)
+_TIMID_HEDGE_MARKERS = (
+    "也许吧",
+    "大概吧",
+    "似乎可能",
+    "不太确定但猜",
+    "应该差不多吧",
+    "感觉有点像就",
+)
+_ANSWER_TONE_LEAK_MARKERS = (
+    "瞎认",
+    "扯淡",
+    "一眼假",
+    "碰瓷",
+    "糊弄",
+    "蒙混",
+    "睁眼",
+    "打脸",
+    "垃圾",
+    "胡说",
+    "别拿",
+    "少拿",
+    "压根",
+    "毙掉",
+    "犯懒",
+    "别装",
+    "少装",
+    "洗不动",
+    "忽悠",
+    "屁话",
+    "蠢",
+    "傻",
+)
+_PROFANITY_MARKERS = (
+    "卧槽",
+    "妈的",
+    "他妈",
+    "操你",
+    "傻逼",
+    "智障",
+    "废物",
+    "滚蛋",
+    "狗屎",
 )
 
 _VERDICT_LINE_RE = re.compile(
@@ -101,6 +219,27 @@ _CAPTION_BLOCK_RE = re.compile(
     re.I,
 )
 
+_JSON_FILE_CACHE: dict[str, tuple[float, Any]] = {}
+
+
+def _load_json_env(env_key: str) -> Any:
+    path_str = os.environ.get(env_key, "").strip()
+    if not path_str:
+        return None
+    p = Path(path_str)
+    if not p.is_file():
+        return None
+    try:
+        mtime = p.stat().st_mtime
+        cached = _JSON_FILE_CACHE.get(path_str)
+        if cached and cached[0] == mtime:
+            return cached[1]
+        data = json.loads(p.read_text(encoding="utf-8"))
+        _JSON_FILE_CACHE[path_str] = (mtime, data)
+        return data
+    except Exception:
+        return None
+
 
 def _estimate_tokens(text: str) -> int:
     zh = sum(1 for c in text if "\u4e00" <= c <= "\u9fff")
@@ -112,21 +251,40 @@ def _tokenize_mixed(text: str) -> list[str]:
     return [t.lower() for t in _CJK_OR_WORD_RE.findall(text or "")]
 
 
-def _token_prf(pred: str, ref: str) -> tuple[float, float, float]:
-    p_toks = _tokenize_mixed(pred)
-    r_toks = _tokenize_mixed(ref)
-    if not p_toks and not r_toks:
+def _counter_prf(p_items: list[Any], r_items: list[Any]) -> tuple[float, float, float]:
+    if not p_items and not r_items:
         return 1.0, 1.0, 1.0
-    if not p_toks or not r_toks:
+    if not p_items or not r_items:
         return 0.0, 0.0, 0.0
-    pc, rc = Counter(p_toks), Counter(r_toks)
+    pc, rc = Counter(p_items), Counter(r_items)
     overlap = sum((pc & rc).values())
     if overlap == 0:
         return 0.0, 0.0, 0.0
-    prec = overlap / len(p_toks)
-    rec = overlap / len(r_toks)
+    prec = overlap / len(p_items)
+    rec = overlap / len(r_items)
     f1 = 2.0 * prec * rec / (prec + rec)
     return prec, rec, f1
+
+
+def _token_prf(pred: str, ref: str) -> tuple[float, float, float]:
+    return _counter_prf(_tokenize_mixed(pred), _tokenize_mixed(ref))
+
+
+def _multigranular_prf(pred: str, ref: str) -> tuple[float, float, float, int, int]:
+    """Combines 0.65 * bigram PRF + 0.35 * unigram PRF to catch attribute misbinding."""
+    p_toks = _tokenize_mixed(pred)
+    r_toks = _tokenize_mixed(ref)
+    u_prec, u_rec, u_f1 = _counter_prf(p_toks, r_toks)
+    if len(p_toks) >= 2 and len(r_toks) >= 2:
+        p_bi = [tuple(p_toks[i : i + 2]) for i in range(len(p_toks) - 1)]
+        r_bi = [tuple(r_toks[i : i + 2]) for i in range(len(r_toks) - 1)]
+        b_prec, b_rec, b_f1 = _counter_prf(p_bi, r_bi)
+        prec = 0.80 * b_prec + 0.20 * u_prec
+        rec = 0.80 * b_rec + 0.20 * u_rec
+        f1 = 0.80 * b_f1 + 0.20 * u_f1
+    else:
+        prec, rec, f1 = u_prec, u_rec, u_f1
+    return prec, rec, f1, len(p_toks), len(r_toks)
 
 
 def _token_f1(pred: str, ref: str) -> float:
@@ -182,10 +340,16 @@ def _build_alias_map(aliases: Any) -> dict[str, str]:
     return alias_map
 
 
-def _set_f1(preds: list[str], golds: list[str], aliases: Any = None) -> float:
-    alias_map = _build_alias_map(aliases)
-    p_set = {alias_map.get(p.strip().lower(), p.strip().lower()) for p in preds if p.strip()}
-    g_set = {alias_map.get(g.strip().lower(), g.strip().lower()) for g in golds if g.strip()}
+def _merge_aliases(meta_aliases: Any) -> dict[str, str]:
+    merged = _build_alias_map(_load_json_env("ENTITY_ALIASES_PATH"))
+    merged.update(_build_alias_map(meta_aliases))
+    return merged
+
+
+def _set_f1(preds: list[str], golds: list[str], alias_map: dict[str, str] | None = None) -> float:
+    amap = alias_map or {}
+    p_set = {amap.get(p.strip().lower(), p.strip().lower()) for p in preds if p.strip()}
+    g_set = {amap.get(g.strip().lower(), g.strip().lower()) for g in golds if g.strip()}
     if not p_set and not g_set:
         return 1.0
     if not p_set or not g_set:
@@ -199,29 +363,29 @@ def _set_f1(preds: list[str], golds: list[str], aliases: Any = None) -> float:
 
 
 def _thinking_length_score(think_tokens: int, mode: str, difficulty: str, rep_ratio: float) -> float:
+    """Concise-friendly anti-bloat curve: no minimum-padding pressure."""
     if mode == "off":
         return 1.0 if think_tokens == 0 else 0.0
-    if think_tokens < 10:
+    if think_tokens < 12:
         return 0.0
-    bounds = {
-        "easy": (40, 220, 600),
-        "medium": (80, 420, 1000),
-        "hard": (150, 750, 1500),
+    caps = {
+        "easy": 450,
+        "medium": 850,
+        "hard": 1350,
     }
-    lo, hi, max_tok = bounds.get(difficulty, bounds["medium"])
-    if lo <= think_tokens <= hi:
+    cap = caps.get(difficulty, caps["medium"])
+    max_tok = int(round(cap * 1.6))
+    if think_tokens <= cap:
         base = 1.0
-    elif think_tokens < lo:
-        base = max(0.0, (think_tokens - 10) / max(1, lo - 10))
     elif think_tokens <= max_tok:
-        base = max(0.0, 1.0 - (think_tokens - hi) / max(1, max_tok - hi))
+        base = max(0.0, 1.0 - (think_tokens - cap) / max(1, max_tok - cap))
     else:
         base = 0.0
     return base * max(0.0, 1.0 - rep_ratio)
 
 
 def _canonical_ip_verdict(raw: Any) -> str:
-    """Normalizes bool / Chinese / English IP presence into has_ip|no_ip|uncertain|ambiguous_hedge|unknown."""
+    """Normalizes bool / Chinese / English IP presence into has_ip|no_ip|uncertain|derivative_lookalike|ambiguous_hedge|unknown."""
     if isinstance(raw, bool):
         return "has_ip" if raw else "no_ip"
     s = str(raw or "").strip().lower()
@@ -240,14 +404,17 @@ def _canonical_ip_verdict(raw: Any) -> str:
             has_no_ip = True
             s_clean = s_clean.replace(p, " ")
 
+    has_lookalike = any(p in s_clean for p in _LOOKALIKE_PHRASES)
     has_ip = any(p in s_clean for p in _HAS_IP_PHRASES)
     has_uncertain = any(p in s_clean for p in _UNCERTAIN_PHRASES)
 
-    hits = int(has_no_ip) + int(has_ip) + int(has_uncertain)
+    hits = int(has_no_ip) + int(has_ip) + int(has_uncertain) + int(has_lookalike)
     if hits > 1:
         return "ambiguous_hedge"
     if has_no_ip:
         return "no_ip"
+    if has_lookalike:
+        return "derivative_lookalike"
     if has_ip:
         return "has_ip"
     if has_uncertain:
@@ -332,7 +499,6 @@ def _parse_caption_payload(answer: str) -> dict[str, Any]:
         except json.JSONDecodeError:
             pass
 
-    # Fallback labeled plain-text parsing
     vm = _VERDICT_LINE_RE.search(answer)
     if vm:
         out["verdict"] = _canonical_ip_verdict(vm.group(1))
@@ -359,16 +525,44 @@ def _parse_caption_payload(answer: str) -> dict[str, Any]:
 
 
 def _contains_affirmative_term(text: str, term: str) -> bool:
-    """Returns True if `term` appears in `text` without an immediate negation prefix."""
+    """Clause-level & pivot-aware affirmative check (handles long-modifier negations)."""
     t = term.strip()
     if not t:
         return False
-    for m in re.finditer(re.escape(t), text, flags=re.I):
-        prefix = text[max(0, m.start() - 8) : m.start()]
-        if _NEGATION_PREFIX_RE.search(prefix):
-            continue
-        return True
+    t_re = re.compile(re.escape(t), re.I)
+    for clause in _CLAUSE_SPLIT_RE.split(text or ""):
+        for m in t_re.finditer(clause):
+            prefix = clause[: m.start()]
+            pivots = list(_CONTRAST_PIVOT_RE.finditer(prefix))
+            active_prefix = prefix[pivots[-1].end() :] if pivots else prefix
+            if _CLAUSE_NEGATION_RE.search(active_prefix):
+                continue
+            return True
     return False
+
+
+def _concrete_visual_evidence_score(text: str, key_cues: list[str] | None = None) -> float:
+    """Measures concrete visual/rule-evidence density (resists empty generic boilerplate)."""
+    s = (text or "").strip()
+    if not s:
+        return 0.0
+    if key_cues:
+        hits = sum(1 for c in key_cues if str(c).strip() and str(c).strip().lower() in s.lower())
+        if hits > 0:
+            return min(1.0, hits / max(1, min(len(key_cues), 4)))
+    matches = {m.group(0).lower() for m in _CONCRETE_VISUAL_CUE_RE.finditer(s)}
+    return min(1.0, len(matches) / 4.0)
+
+
+def _extract_think_polarity(pred_think: str) -> str:
+    """Checks tail first, then falls back to last explicit conclusion clause (prevents tail-silence bypass)."""
+    tail_v = _canonical_ip_verdict(pred_think[-260:])
+    if tail_v in ("has_ip", "no_ip", "derivative_lookalike"):
+        return tail_v
+    clauses = _THINK_CONCLUSION_CLAUSE_RE.findall(pred_think)
+    if clauses:
+        return _canonical_ip_verdict(clauses[-1])
+    return tail_v
 
 
 def score_ip_caption_detail(
@@ -378,9 +572,9 @@ def score_ip_caption_detail(
     prompt: str | None = None,
 ) -> dict[str, Any]:
     """6-Axis Anti-Hacking IP QA-Caption RL Reward with full diagnostic breakdown."""
-    del prompt  # Reserved for future prompt-aware checks
+    del prompt
     meta = meta or {}
-    gold_think, gold_ans, _, _ = _split_think_and_answer(solution)
+    _, gold_ans, _, _ = _split_think_and_answer(solution)
     gold = _parse_caption_payload(gold_ans)
     if "has_ip" in meta and meta["has_ip"] is not None:
         gold["verdict"] = _canonical_ip_verdict(meta["has_ip"])
@@ -395,8 +589,8 @@ def score_ip_caption_detail(
     pred = _parse_caption_payload(pred_ans)
 
     pv, gv = pred["verdict"], gold["verdict"]
-    aliases = meta.get("entity_aliases")
-    entity_f1 = _set_f1(pred["entities"], gold["entities"], aliases=aliases)
+    alias_map = _merge_aliases(meta.get("entity_aliases"))
+    entity_f1 = _set_f1(pred["entities"], gold["entities"], alias_map=alias_map)
 
     internal_contradiction = (pv == "no_ip" and len(pred["entities"]) > 0) or (
         pv == "has_ip" and len(gold["entities"]) > 0 and len(pred["entities"]) == 0
@@ -413,15 +607,31 @@ def score_ip_caption_detail(
         if pv == "no_ip" and not pred["entities"]:
             verdict_score = 1.00
             verdict_gate = 1.00
-        elif pv == "no_ip":  # internal contradiction: no_ip + non-empty entities
+        elif pv == "no_ip":
             verdict_score = -0.45
             verdict_gate = 0.10
+        elif pv == "derivative_lookalike":
+            verdict_score = 0.25
+            verdict_gate = 0.45
         elif pv == "uncertain":
-            verdict_score = 0.10
-            verdict_gate = 0.25
+            verdict_score = 0.00
+            verdict_gate = 0.15
         else:  # False Positive / fanart over-recall
-            verdict_score = -0.65
+            verdict_score = -0.60
             verdict_gate = 0.10
+    elif gv == "derivative_lookalike":
+        if pv == "derivative_lookalike":
+            verdict_score = 1.00
+            verdict_gate = 1.00
+        elif pv == "no_ip":
+            verdict_score = 0.35
+            verdict_gate = 0.50
+        elif pv == "uncertain":
+            verdict_score = 0.05
+            verdict_gate = 0.20
+        else:
+            verdict_score = -0.50
+            verdict_gate = 0.12
     elif gv == "has_ip":
         if pv == "has_ip":
             if gold["entities"]:
@@ -438,11 +648,11 @@ def score_ip_caption_detail(
                 verdict_score = 1.00
                 verdict_gate = 1.00
         elif pv == "uncertain":
-            verdict_score = 0.05
-            verdict_gate = 0.20
-        else:  # False Negative on standard IP
-            verdict_score = -0.45
+            verdict_score = 0.00
             verdict_gate = 0.15
+        else:  # False Negative on standard IP
+            verdict_score = -0.55
+            verdict_gate = 0.12
     else:  # gv == "uncertain"
         if pv == "uncertain":
             verdict_score = 1.00
@@ -477,7 +687,7 @@ def score_ip_caption_detail(
         + 0.15 * hygiene_score
     )
 
-    # Axis 3: Fine-Grained Caption Faithfulness & Discriminative Cue Alignment (weight 0.24)
+    # Axis 3: Fine-Grained Caption Faithfulness & Concrete Visual Cues (weight 0.24)
     pred_cap = pred["caption"].strip()
     gold_cap = gold["caption"].strip()
     if gold_cap and _estimate_tokens(pred_cap) < 5:
@@ -485,25 +695,13 @@ def score_ip_caption_detail(
     elif not gold_cap:
         caption_precision_f1 = 1.0 if pred_cap else 0.0
     else:
-        prec, _, f1 = _token_prf(pred_cap, gold_cap)
-        caption_precision_f1 = min(1.0, (0.55 * prec + 0.45 * f1) / 0.80)
+        prec, _, f1, p_cnt, g_cnt = _multigranular_prf(pred_cap, gold_cap)
+        len_cov = min(1.0, p_cnt / max(1.0, 0.35 * g_cnt)) if g_cnt >= 20 else 1.0
+        caption_precision_f1 = min(1.0, (0.30 * prec + 0.70 * f1) / 0.95) * len_cov
 
-    cues = meta.get("key_visual_cues") or meta.get("required_details") or []
-    if isinstance(cues, list) and cues:
-        hits = sum(1 for c in cues if str(c).strip() and str(c).strip().lower() in pred_cap.lower())
-        discriminative_cue_score = hits / len(cues)
-    else:
-        aspect_groups = (
-            ("发", "头发", "长发", "短发", "耳", "尖耳", "精灵耳", "hair", "ear"),
-            ("眼", "瞳", "五官", "表情", "eye"),
-            ("服", "衣", "裙", "礼服", "袖", "配色", "outfit", "dress"),
-            ("饰", "发饰", "徽", "纹", "手持", "背景", "accessory", "ornament"),
-            ("画风", "构图", "视角", "特写", "立绘", "二创", "style", "composition"),
-        )
-        aspect_hits = sum(
-            1 for grp in aspect_groups if any(k in pred_cap.lower() for k in grp)
-        )
-        discriminative_cue_score = aspect_hits / len(aspect_groups)
+    raw_cues = meta.get("key_visual_cues") or meta.get("required_details") or []
+    key_cues = [str(c) for c in raw_cues if str(c).strip()] if isinstance(raw_cues, list) else []
+    discriminative_cue_score = _concrete_visual_evidence_score(pred_cap, key_cues=key_cues or None)
 
     caption_faithfulness = 1.0
     caption_hallucination_penalty = 0.0
@@ -516,20 +714,27 @@ def score_ip_caption_detail(
                 caption_hallucination_penalty = -0.25
                 break
 
-    confusable = meta.get("confusable_entities") or []
     confusable_expanded: set[str] = set()
-    alias_map = _build_alias_map(aliases)
-    if isinstance(confusable, list):
-        for ce in confusable:
-            ce_s = str(ce).strip()
-            if not ce_s:
-                continue
-            confusable_expanded.add(ce_s)
-            ce_canon = alias_map.get(ce_s.lower())
-            if ce_canon:
-                for k, v in alias_map.items():
-                    if v == ce_canon:
-                        confusable_expanded.add(k)
+    confusable = list(meta.get("confusable_entities") or [])
+    global_groups = _load_json_env("CONFUSABLE_GROUPS_PATH")
+    if isinstance(global_groups, list):
+        gold_pred_canon = {alias_map.get(x.lower(), x.lower()) for x in (gold["entities"] + pred["entities"])}
+        for grp in global_groups:
+            if isinstance(grp, list):
+                grp_canon = {alias_map.get(str(x).strip().lower(), str(x).strip().lower()) for x in grp}
+                if gold_pred_canon & grp_canon:
+                    confusable.extend(str(x) for x in grp)
+
+    for ce in confusable:
+        ce_s = str(ce).strip()
+        if not ce_s:
+            continue
+        confusable_expanded.add(ce_s)
+        ce_canon = alias_map.get(ce_s.lower())
+        if ce_canon:
+            for k, v in alias_map.items():
+                if v == ce_canon:
+                    confusable_expanded.add(k)
 
     if gv == "no_ip" and caption_hallucination_penalty == 0.0 and confusable_expanded:
         for ce in confusable_expanded:
@@ -547,11 +752,10 @@ def score_ip_caption_detail(
         + 0.25 * caption_faithfulness
     )
 
-    # Axis 4: Think-Answer Consistency & Visual Verification Reasoning (weight 0.12)
+    # Axis 4: Think-Answer Consistency, Concrete Visual Grounding & Thinking Style (weight 0.14)
     contradiction_penalty = 0.0
     if has_think and pred_think:
-        tail = pred_think[-200:]
-        think_verdict = _canonical_ip_verdict(tail)
+        think_verdict = _extract_think_polarity(pred_think)
         if think_verdict in ("has_ip", "no_ip") and pv in ("has_ip", "no_ip") and think_verdict != pv:
             consistency_score = 0.0
             contradiction_penalty = -0.20
@@ -564,23 +768,27 @@ def score_ip_caption_detail(
         consistency_score = 0.0
         contradiction_penalty = -0.20
 
-    reason_text = (pred_think + "\n" + pred_cap).strip()
-    stage_hits = sum(
-        1
-        for kw_group in (
-            ("主体", "画风", "构图", "画面", "人物", "角色", "style"),
-            ("发", "耳", "瞳", "服", "饰", "hair", "outfit"),
-            ("核对", "排除", "区分", "相似", "二创", "并非", "缺少", "特征", "verify", "exclude"),
-            ("结论", "判定", "因此", "综上", "ip", "verdict"),
-        )
-        if any(k in reason_text.lower() for k in kw_group)
-    )
-    structure_score = stage_hits / 4.0
-    gold_ref_reason = (gold_think + "\n" + gold_cap).strip()
-    ref_align = min(1.0, _token_f1(reason_text, gold_ref_reason) / 0.80) if gold_ref_reason else 1.0
-    reasoning_score = 0.45 * consistency_score + 0.30 * structure_score + 0.25 * ref_align
+    think_evidence_score = _concrete_visual_evidence_score(pred_think, key_cues=key_cues or None)
+    thinking_style = str(meta.get("thinking_style") or os.environ.get("THINKING_STYLE", "auto")).strip().lower()
 
-    # Axis 5: Difficulty-Adaptive Thinking Length Calibration (weight 0.06)
+    answer_tone_leak = any(m in pred_ans for m in _ANSWER_TONE_LEAK_MARKERS) or any(
+        m in pred_ans for m in _PROFANITY_MARKERS
+    )
+    profanity_in_think = any(m in pred_think for m in _PROFANITY_MARKERS)
+
+    style_score = 0.0
+    if thinking_style == "sharp_critical" and has_think and pred_think:
+        sharp_hits = sum(1 for m in _SHARP_CRITICAL_MARKERS if m in pred_think)
+        raw_sharp = min(1.0, sharp_hits / 2.0)
+        if any(m in pred_think for m in _TIMID_HEDGE_MARKERS):
+            raw_sharp = max(0.0, raw_sharp - 0.30)
+        # Anti-empty-snark lock: sharp tone only earns credit when backed by concrete visual evidence and clean answer
+        style_score = 0.0 if answer_tone_leak else (raw_sharp * think_evidence_score)
+        reasoning_score = 0.40 * consistency_score + 0.30 * think_evidence_score + 0.30 * style_score
+    else:
+        reasoning_score = 0.50 * consistency_score + 0.50 * think_evidence_score
+
+    # Axis 5: Difficulty-Adaptive Thinking Length Calibration (weight 0.04)
     rep_ratio = _ngram_repetition_ratio(completion or "", n=8)
     think_tokens = _estimate_tokens(pred_think)
     difficulty = str(meta.get("difficulty", "medium")).lower()
@@ -590,6 +798,8 @@ def score_ip_caption_detail(
     repetition_penalty = -min(0.35, (rep_ratio - 0.22) * 0.8) if rep_ratio > 0.22 else 0.0
     verbosity_penalty = -0.15 if (not pred_ans or len(pred_ans) > max(3.5 * len(gold_ans), 1800)) else 0.0
     control_token_penalty = -0.30 if (ctrl_leak or not think_balanced) else 0.0
+    answer_tone_leak_penalty = -0.20 if answer_tone_leak else 0.0
+    profanity_penalty = -0.25 if profanity_in_think else 0.0
 
     gold_ent_canon = {alias_map.get(g.lower(), g.lower()) for g in gold["entities"]}
     pred_ent_canon = {alias_map.get(p.lower(), p.lower()) for p in pred["entities"]}
@@ -605,6 +815,8 @@ def score_ip_caption_detail(
         + caption_hallucination_penalty
         + contradiction_penalty
         + shortcut_fp_trap_penalty
+        + answer_tone_leak_penalty
+        + profanity_penalty
     )
 
     raw_score = (
@@ -613,8 +825,8 @@ def score_ip_caption_detail(
         * (
             0.12 * instruction_score
             + 0.24 * caption_score
-            + 0.12 * reasoning_score
-            + 0.06 * think_len_score
+            + 0.14 * reasoning_score
+            + 0.04 * think_len_score
         )
         + 0.08 * (1.0 if verdict_gate >= 0.999 else 0.0)
         + total_penalties
@@ -633,6 +845,9 @@ def score_ip_caption_detail(
         "instruction_score": round(instruction_score, 4),
         "caption_score": round(caption_score, 4),
         "reasoning_score": round(reasoning_score, 4),
+        "think_evidence_score": round(think_evidence_score, 4),
+        "style_score": round(style_score, 4),
+        "thinking_style": thinking_style,
         "think_len_score": round(think_len_score, 4),
         "think_tokens": think_tokens,
         "repetition_ratio": round(rep_ratio, 4),
@@ -643,6 +858,8 @@ def score_ip_caption_detail(
             "caption_hallucination": round(caption_hallucination_penalty, 4),
             "contradiction": round(contradiction_penalty, 4),
             "shortcut_fp_trap": round(shortcut_fp_trap_penalty, 4),
+            "answer_tone_leak": round(answer_tone_leak_penalty, 4),
+            "profanity": round(profanity_penalty, 4),
         },
     }
 
@@ -697,6 +914,19 @@ def analyze_caption_rollout_group(details: list[dict[str, Any]]) -> dict[str, An
     }
 
 
+def _encode_image_data_url(img_path: str) -> str | None:
+    p = Path(img_path)
+    if not p.is_file():
+        return None
+    mime, _ = mimetypes.guess_type(str(p))
+    mime = mime or "image/jpeg"
+    try:
+        b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+        return f"data:{mime};base64,{b64}"
+    except Exception:
+        return None
+
+
 class IPCaptionRLORM(ORM):
     def __call__(self, completions: list[str], solution: list[str], **kwargs: Any) -> list[float]:
         metas = kwargs.get("meta") or [{} for _ in completions]
@@ -734,25 +964,27 @@ class IPCaptionReasoningThinkORM(ORM):
         out: list[float] = []
         for c, s, m in zip(completions, solution, metas):
             d = score_ip_caption_detail(c, s, meta=m if isinstance(m, dict) else {})
-            out.append(round(0.65 * d["reasoning_score"] + 0.35 * d["think_len_score"], 4))
+            out.append(round(0.75 * d["reasoning_score"] + 0.25 * d["think_len_score"], 4))
         return out
 
 
 class IPCaptionJudgeOpenAIORM(ORM):
-    """Hybrid ORM: hard Axis-1 verdict/entity + anti-hacking + OpenAI-compatible caption faithfulness judge."""
+    """Hybrid ORM: hard Axis-1 verdict/entity + anti-hacking + concurrent OpenAI-compatible (optionally multimodal) Judge."""
 
     def __call__(self, completions: list[str], solution: list[str], **kwargs: Any) -> list[float]:
         base = os.environ.get("JUDGE_API_BASE", "").strip().rstrip("/")
         model = os.environ.get("JUDGE_MODEL", "").strip()
         metas = kwargs.get("meta") or [{} for _ in completions]
+        images_list = kwargs.get("images") or [None for _ in completions]
         if not base or not model:
             return IPCaptionRLORM()(completions, solution, **kwargs)
 
         api_key = os.environ.get("JUDGE_API_KEY", "EMPTY")
+        use_mm = os.environ.get("JUDGE_MULTIMODAL", "0") == "1"
         max_workers = min(max(1, int(os.environ.get("JUDGE_MAX_WORKERS", "16"))), max(1, len(completions)))
 
-        def _score_one(item: tuple[str, str, Any]) -> float:
-            c, s, m = item
+        def _score_one(item: tuple[str, str, Any, Any]) -> float:
+            c, s, m, imgs = item
             meta_d = m if isinstance(m, dict) else {}
             d = score_ip_caption_detail(c, s, meta=meta_d)
             _, pred_ans, _, _ = _split_think_and_answer(c)
@@ -761,19 +993,27 @@ class IPCaptionJudgeOpenAIORM(ORM):
             gold_cap = _parse_caption_payload(gold_ans)["caption"] or gold_ans
 
             judge_cap = d["caption_score"]
+            text_prompt = (
+                "Rate visual faithfulness and fine-grained detail alignment of the Prediction caption "
+                "from 0.0 to 1.0. Do NOT penalize real visual details visible in the image (such as carriers, "
+                "packaging text, OCR, corner logos, or watermarks) even if omitted from Reference; strictly "
+                "penalize fabricated traits or unprofessional/slang tone. Output only a float.\n"
+                f"Reference: {gold_cap}\nPrediction: {pred_cap}"
+            )
+            content: Any = text_prompt
+            if use_mm and isinstance(imgs, list) and imgs:
+                parts: list[dict[str, Any]] = []
+                for im in imgs[:2]:
+                    data_url = _encode_image_data_url(str(im))
+                    if data_url:
+                        parts.append({"type": "image_url", "image_url": {"url": data_url}})
+                if parts:
+                    parts.append({"type": "text", "text": text_prompt})
+                    content = parts
+
             payload = {
                 "model": model,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": (
-                            "Rate visual faithfulness and fine-grained detail alignment of the Prediction caption "
-                            "against the Reference caption from 0.0 to 1.0 (penalize hallucinated details). "
-                            "Output only a float.\n"
-                            f"Reference: {gold_cap}\nPrediction: {pred_cap}"
-                        ),
-                    }
-                ],
+                "messages": [{"role": "user", "content": content}],
                 "temperature": 0.0,
                 "max_tokens": 16,
             }
@@ -797,8 +1037,8 @@ class IPCaptionJudgeOpenAIORM(ORM):
                 * (
                     0.12 * d["instruction_score"]
                     + 0.24 * judge_cap
-                    + 0.12 * d["reasoning_score"]
-                    + 0.06 * d["think_len_score"]
+                    + 0.14 * d["reasoning_score"]
+                    + 0.04 * d["think_len_score"]
                 )
                 + 0.08 * (1.0 if d["verdict_gate"] >= 0.999 else 0.0)
                 + penalties_sum
@@ -806,7 +1046,7 @@ class IPCaptionJudgeOpenAIORM(ORM):
             return max(-1.0, min(1.0, round(raw_score, 4)))
 
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            return list(pool.map(_score_one, zip(completions, solution, metas)))
+            return list(pool.map(_score_one, zip(completions, solution, metas, images_list)))
 
 
 orms["ip_caption_rl"] = IPCaptionRLORM

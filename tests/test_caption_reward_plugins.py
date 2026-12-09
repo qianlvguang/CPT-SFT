@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -24,7 +26,7 @@ from training.post.caption_reward_plugins import (
     score_ip_caption_detail,
 )
 from training.post.launcher import build_post_plan, parse_args
-from training.post.reward_plugins import orms as main_orms
+from training.post.reward_plugins import orms as main_orms, score_commodity_audit_detail
 from training.post.sft_to_rl import convert_sft_jsonl_to_rl
 from training.post.validate_post_dataset import validate_post_jsonl
 
@@ -263,6 +265,138 @@ class TestCaptionRewardPluginsAndRLMFU(unittest.TestCase):
         )
         self.assertIn("--epsilon_high 0.28", proc.stdout)
         self.assertIn("--async_generate true", proc.stdout)
+
+    def test_redteam_anti_hacking_fixes(self) -> None:
+        # 1. Single-char attribute misbinding: "紫发白衣" vs "白发紫衣"
+        gold_attr = '{"has_ip": true, "entities": ["艾米莉亚"], "caption": "白发紫衣精灵耳少女，佩戴绿色花朵发饰。"}'
+        swapped = '{"has_ip": true, "entities": ["艾米莉亚"], "caption": "紫发白衣精灵耳少女，佩戴绿色花朵发饰。"}'
+        res_swap = score_ip_caption_detail(swapped, gold_attr, meta={"has_ip": True, "entities": ["艾米莉亚"]})
+        res_exact = score_ip_caption_detail(gold_attr, gold_attr, meta={"has_ip": True, "entities": ["艾米莉亚"]})
+        self.assertLess(res_swap["caption_score"], res_exact["caption_score"] - 0.03)
+
+        # 2. Empty generic boilerplate caption cannot farm high caption_score
+        boilerplate = '{"has_ip": true, "entities": ["艾米莉亚"], "caption": "二次元画风，人物头发、眼睛、服饰和发饰细节清晰。"}'
+        res_bp = score_ip_caption_detail(boilerplate, gold_attr, meta={"has_ip": True, "entities": ["艾米莉亚"]})
+        self.assertLess(res_bp["caption_score"], 0.65)
+
+        # 3. Tail-silence contradiction bypass caught
+        tail_silent = (
+            "<think>特征完全符合艾米莉亚，结论：包含已知IP艾米莉亚。"
+            + ("接下来我将按照系统要求的格式整理并输出最终的JSON结果。" * 6)
+            + "</think>"
+            '{"has_ip": false, "entities": [], "caption": "银白长发精灵耳少女。"}'
+        )
+        res_ts = score_ip_caption_detail(tail_silent, gold_attr, meta={"has_ip": True, "entities": ["艾米莉亚"]})
+        self.assertEqual(res_ts["penalties"]["contradiction"], -0.20)
+
+        # 4. Clause-level negation vs pivot-aware affirmative hallucination
+        meta_neg = {"has_ip": False, "entities": [], "forbidden_cues": ["绿色花朵发饰"], "confusable_entities": ["艾米莉亚"]}
+        gold_neg = '{"has_ip": false, "entities": [], "caption": "银白长发精灵耳少女，头戴金色发冠。"}'
+        long_neg = '{"has_ip": false, "entities": [], "caption": "银白长发精灵耳少女，并未佩戴艾米莉亚标志性的绿色花朵发饰。"}'
+        self.assertEqual(score_ip_caption_detail(long_neg, gold_neg, meta=meta_neg)["penalties"]["caption_hallucination"], 0.0)
+
+        pivot_hal = '{"has_ip": false, "entities": [], "caption": "并非原创角色，而是艾米莉亚，佩戴绿色花朵发饰。"}'
+        self.assertEqual(score_ip_caption_detail(pivot_hal, gold_neg, meta=meta_neg)["penalties"]["caption_hallucination"], -0.25)
+
+        # 5. Global ENTITY_ALIASES_PATH with empty per-sample meta
+        with tempfile.TemporaryDirectory() as td:
+            alias_file = Path(td) / "aliases.json"
+            alias_file.write_text(json.dumps({"艾米莉亚": ["爱蜜莉雅", "Emilia"]}, ensure_ascii=False), encoding="utf-8")
+            old_val = os.environ.get("ENTITY_ALIASES_PATH")
+            os.environ["ENTITY_ALIASES_PATH"] = str(alias_file)
+            try:
+                res_alias = score_ip_caption_detail(
+                    '{"has_ip": true, "entities": ["Emilia"], "caption": "银白长发精灵耳少女，绿色花朵发饰。"}',
+                    '{"has_ip": true, "entities": ["艾米莉亚"], "caption": "银白长发精灵耳少女，绿色花朵发饰。"}',
+                )
+                self.assertEqual(res_alias["entity_f1"], 1.0)
+            finally:
+                if old_val is None:
+                    os.environ.pop("ENTITY_ALIASES_PATH", None)
+                else:
+                    os.environ["ENTITY_ALIASES_PATH"] = old_val
+
+    def test_sharp_critical_thinking_and_clean_answer(self) -> None:
+        gold = (
+            "<think>别拿白发精灵耳就瞎认艾米莉亚，这种碰瓷套路一眼假：她头戴金色月牙发冠，琥珀瞳，根本没有绿色花朵发饰，直接毙掉，结论无已知IP。</think>"
+            '{"has_ip": false, "entities": [], "caption": "原创银白长发精灵耳少女，琥珀色眼眸，头戴金色月牙发冠，身穿紫白渐变长裙。"}'
+        )
+        meta = {
+            "has_ip": False,
+            "entities": [],
+            "key_visual_cues": ["银白长发", "精灵耳", "金色月牙发冠", "琥珀"],
+            "thinking_mode": "on",
+            "thinking_style": "sharp_critical",
+            "difficulty": "hard",
+            "require_json": True,
+        }
+        sharp_good = score_ip_caption_detail(gold, gold, meta=meta)
+        self.assertGreater(sharp_good["score"], 0.85)
+        self.assertGreaterEqual(sharp_good["style_score"], 0.75)
+        self.assertEqual(sharp_good["penalties"]["answer_tone_leak"], 0.0)
+
+        # Empty snark without concrete visual evidence gets style_score == 0.0
+        empty_snark = (
+            "<think>别拿这种东西来糊弄我，一眼假，纯属扯淡，毫无依据，直接毙掉，结论无IP。</think>"
+            '{"has_ip": false, "entities": [], "caption": "原创银白长发精灵耳少女，琥珀色眼眸，头戴金色月牙发冠。"}'
+        )
+        self.assertEqual(score_ip_caption_detail(empty_snark, gold, meta=meta)["style_score"], 0.0)
+
+        # Cynical sharp <think> that wrongly rejects a true standard IP is crushed
+        true_ip_gold = '{"has_ip": true, "entities": ["艾米莉亚"], "caption": "银白长发精灵耳少女，绿色花朵发饰，紫白礼服。"}'
+        cynical_fn = (
+            "<think>别拿白发精灵耳硬套，一眼假，直接毙掉，结论无IP。</think>"
+            '{"has_ip": false, "entities": [], "caption": "白发精灵耳少女，绿色花朵发饰。"}'
+        )
+        self.assertLess(
+            score_ip_caption_detail(cynical_fn, true_ip_gold, meta={"has_ip": True, "entities": ["艾米莉亚"], "thinking_style": "sharp_critical"})["score"],
+            -0.10,
+        )
+
+        # Biting tone leaking into final caption/answer triggers answer_tone_leak
+        leaked = (
+            "<think>别拿金色月牙发冠硬套艾米莉亚，一眼假，结论无IP。</think>"
+            '{"has_ip": false, "entities": [], "caption": "别拿这种一眼假的图来碰瓷，银白长发精灵耳少女。"}'
+        )
+        leaked_res = score_ip_caption_detail(leaked, gold, meta=meta)
+        self.assertEqual(leaked_res["penalties"]["answer_tone_leak"], -0.20)
+        self.assertEqual(leaked_res["style_score"], 0.0)
+
+        # Vulgar profanity in <think> triggers profanity penalty
+        profane = (
+            "<think>卧槽，别拿金色月牙发冠硬套，一眼假，结论无IP。</think>"
+            '{"has_ip": false, "entities": [], "caption": "原创银白长发精灵耳少女，琥珀色眼眸，头戴金色月牙发冠。"}'
+        )
+        self.assertEqual(score_ip_caption_detail(profane, gold, meta=meta)["penalties"]["profanity"], -0.25)
+
+        # Commodity audit sharp_critical compatibility + answer_tone_leak
+        audit_gold = '{"verdict": "risk", "entities": ["BrandX"], "rules": ["R1"], "bboxes": [[100, 200, 300, 400]], "evidence_source": "image", "reason": "包盖中央有BrandX徽标。"}'
+        audit_sharp = (
+            "<think>直说，包盖中央BrandX金属徽标明摆着，无授权铁证，命中R1，别拿普通包糊弄，结论侵权风险。</think>"
+            + audit_gold
+        )
+        audit_res = score_commodity_audit_detail(audit_sharp, audit_gold, meta={"thinking_mode": "on", "thinking_style": "sharp_critical"})
+        self.assertGreater(audit_res["score"], 0.75)
+        self.assertEqual(audit_res["penalties"]["answer_tone_leak"], 0.0)
+
+    def test_launcher_thinking_style_and_beta_warning(self) -> None:
+        plan = build_post_plan(parse_args([
+            "--route", "rl_gspo",
+            "--rl-algo", "gspo_dapo",
+            "--model-family", "qwen4_35b_a3b",
+            "--gpus", "8",
+            "--model", "/mock/qwen4",
+            "--sft-dataset", "schema/examples/sft_ip_caption_example.jsonl",
+            "--reward-funcs", "ip_caption_rl",
+            "--thinking-style", "sharp_critical",
+            "--entity-aliases-path", "/mock/aliases.json",
+            "--judge-multimodal", "true",
+            "--vllm-mode", "server",
+        ]))
+        self.assertEqual(plan["env"]["THINKING_STYLE"], "sharp_critical")
+        self.assertEqual(plan["env"]["ENTITY_ALIASES_PATH"], "/mock/aliases.json")
+        self.assertEqual(plan["env"]["JUDGE_MULTIMODAL"], "1")
+        self.assertTrue(any("beta=0.0" in w for w in plan["warnings"]))
 
 
 if __name__ == "__main__":

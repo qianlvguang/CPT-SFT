@@ -37,6 +37,26 @@ _RISK_TERMS = ("risk", "infring", "violat", "reject", "block", "高风险", "侵
 _SAFE_TERMS = ("safe", "compliant", "pass", "benign", "clear", "合规", "不侵权", "无风险", "放行", "通过")
 _ABSTAIN_TERMS = ("abstain", "uncertain", "review", "insufficient", "存疑", "证据不足", "待复核", "转人工", "无法确认")
 
+_AUDIT_CONCLUSION_CLAUSE_RE = re.compile(
+    r"(?:因此|所以|综上|结论|判定|实锤|铁证|直接拦截|直接放行)[^。\n]{0,60}",
+    re.I,
+)
+_AUDIT_SHARP_MARKERS = (
+    "别拿", "少拿", "硬套", "碰瓷", "瞎认", "糊弄", "漏洞百出", "一眼假", "扯淡", "纯属",
+    "根本不是", "根本没", "差远了", "站不住脚", "毫不相干", "忽悠", "睁眼", "直说", "蒙混",
+    "说白了", "明摆着", "毫无依据", "强行", "实锤", "铁证", "一针见血", "毫不留情", "压根",
+    "哪来的", "凭什么", "犯懒", "充数", "露馅", "破绽", "毙掉", "少装", "别装", "洗不动", "毫无说服力",
+)
+_AUDIT_ANSWER_TONE_LEAK_MARKERS = (
+    "瞎认", "扯淡", "一眼假", "碰瓷", "糊弄", "蒙混", "睁眼", "打脸", "垃圾", "胡说",
+    "别拿", "少拿", "压根", "毙掉", "犯懒", "别装", "少装", "洗不动", "忽悠", "屁话", "蠢", "傻",
+)
+_AUDIT_PROFANITY_MARKERS = ("卧槽", "妈的", "他妈", "操你", "傻逼", "智障", "废物", "滚蛋", "狗屎")
+_AUDIT_EVIDENCE_RE = re.compile(
+    r"(?:徽标|商标|字标|logo|包装|手提包|手机壳|卫衣|袖口|吊牌|授权|兼容|豁免|R\d{1,3}|[0-9]{2,4})",
+    re.I,
+)
+
 
 def _estimate_tokens(text: str) -> int:
     zh = sum(1 for c in text if "\u4e00" <= c <= "\u9fff")
@@ -197,6 +217,19 @@ def _mean_greedy_iou(preds: list[list[int]], golds: list[list[int]]) -> float:
 
 def _set_f1(preds: list[str], golds: list[str], aliases: Any = None) -> float:
     alias_map: dict[str, str] = {}
+    env_alias_path = os.environ.get("ENTITY_ALIASES_PATH", "").strip()
+    if env_alias_path and Path(env_alias_path).is_file():
+        try:
+            env_aliases = json.loads(Path(env_alias_path).read_text(encoding="utf-8"))
+            if isinstance(env_aliases, dict):
+                for canon, alts in env_aliases.items():
+                    c_low = str(canon).strip().lower()
+                    alias_map[c_low] = c_low
+                    if isinstance(alts, list):
+                        for a in alts:
+                            alias_map[str(a).strip().lower()] = c_low
+        except Exception:
+            pass
     if isinstance(aliases, dict):
         for canon, alts in aliases.items():
             c_low = str(canon).strip().lower()
@@ -323,8 +356,12 @@ def score_commodity_audit_detail(
     # Axis 4: Reasoning Quality & Think-Answer Self-Consistency
     contradiction_penalty = 0.0
     if has_think and pred_think:
-        tail = pred_think[-160:]
+        tail = pred_think[-200:]
         think_verdict = _canonical_verdict(tail)
+        if think_verdict == "unknown":
+            clauses = _AUDIT_CONCLUSION_CLAUSE_RE.findall(pred_think)
+            if clauses:
+                think_verdict = _canonical_verdict(clauses[-1])
         if think_verdict in ("positive_risk", "negative_safe") and pv in ("positive_risk", "negative_safe") and think_verdict != pv:
             consistency_score = 0.0
             contradiction_penalty = -0.20
@@ -333,21 +370,36 @@ def score_commodity_audit_detail(
     else:
         consistency_score = 1.0 if t_mode != "on" else 0.0
 
-    reason_text = (pred_think + "\n" + pred["reason"]).strip()
-    gold_reason_text = gold["reason"] or gold_ans
-    f1_ref = min(1.0, _token_f1(reason_text, gold_reason_text) / 0.85) if gold_reason_text else 1.0
-    stage_hits = sum(
-        1
-        for kw_group in (
-            ("商品", "载体", "图片", "外观", "product"),
-            ("图案", "标识", "文字", "标题", "logo", "text"),
-            ("规则", "条款", "授权", "豁免", "兼容", "rule"),
-            ("结论", "判定", "因此", "综上", "verdict"),
-        )
-        if any(k in reason_text.lower() for k in kw_group)
+    thinking_style = str(meta.get("thinking_style") or os.environ.get("THINKING_STYLE", "auto")).strip().lower()
+    answer_tone_leak = any(m in pred_ans for m in _AUDIT_ANSWER_TONE_LEAK_MARKERS) or any(
+        m in pred_ans for m in _AUDIT_PROFANITY_MARKERS
     )
-    structure_score = stage_hits / 4.0
-    reasoning_score = 0.35 * consistency_score + 0.35 * f1_ref + 0.30 * structure_score
+    profanity_in_think = any(m in pred_think for m in _AUDIT_PROFANITY_MARKERS)
+
+    if thinking_style == "sharp_critical" and has_think and pred_think:
+        gold_reason_text = gold["reason"] or gold_ans
+        f1_ref = min(1.0, _token_f1(pred["reason"], gold_reason_text) / 0.85) if gold_reason_text else 1.0
+        ev_hits = len({m.group(0).lower() for m in _AUDIT_EVIDENCE_RE.finditer(pred_think)})
+        ev_score = min(1.0, ev_hits / 3.0)
+        sharp_hits = sum(1 for m in _AUDIT_SHARP_MARKERS if m in pred_think)
+        style_score = 0.0 if answer_tone_leak else (min(1.0, sharp_hits / 2.0) * ev_score)
+        reasoning_score = 0.35 * consistency_score + 0.25 * f1_ref + 0.20 * ev_score + 0.20 * style_score
+    else:
+        reason_text = (pred_think + "\n" + pred["reason"]).strip()
+        gold_reason_text = gold["reason"] or gold_ans
+        f1_ref = min(1.0, _token_f1(reason_text, gold_reason_text) / 0.85) if gold_reason_text else 1.0
+        stage_hits = sum(
+            1
+            for kw_group in (
+                ("商品", "载体", "图片", "外观", "product"),
+                ("图案", "标识", "文字", "标题", "logo", "text"),
+                ("规则", "条款", "授权", "豁免", "兼容", "rule"),
+                ("结论", "判定", "因此", "综上", "verdict"),
+            )
+            if any(k in reason_text.lower() for k in kw_group)
+        )
+        structure_score = stage_hits / 4.0
+        reasoning_score = 0.35 * consistency_score + 0.35 * f1_ref + 0.30 * structure_score
 
     # Axis 5: Difficulty-Adaptive Thinking Length Calibration
     rep_ratio = _ngram_repetition_ratio(completion or "", n=8)
@@ -362,6 +414,8 @@ def score_commodity_audit_detail(
     strong_prior_trap_penalty = (
         -0.15 if ((meta.get("hard_negative") or meta.get("image_text_conflict")) and pv != gv) else 0.0
     )
+    answer_tone_leak_penalty = -0.20 if answer_tone_leak else 0.0
+    profanity_penalty = -0.25 if profanity_in_think else 0.0
 
     total_penalties = (
         repetition_penalty
@@ -370,6 +424,8 @@ def score_commodity_audit_detail(
         + visual_hallucination_penalty
         + contradiction_penalty
         + strong_prior_trap_penalty
+        + answer_tone_leak_penalty
+        + profanity_penalty
     )
 
     # Weighted aggregation (secondary axes gated by verdict_gate)
@@ -406,6 +462,8 @@ def score_commodity_audit_detail(
             "visual_hallucination": round(visual_hallucination_penalty, 4),
             "contradiction": round(contradiction_penalty, 4),
             "strong_prior_trap": round(strong_prior_trap_penalty, 4),
+            "answer_tone_leak": round(answer_tone_leak_penalty, 4),
+            "profanity": round(profanity_penalty, 4),
         },
     }
 

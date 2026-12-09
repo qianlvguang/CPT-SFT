@@ -80,4 +80,6 @@
 - `key_visual_cues`：`list[str]`，必须核对到的排他性细粒度视觉线索
 - `forbidden_cues`：`list[str]`，图中不存在的禁止幻觉线索（若在 caption 中肯定出现触发 `-0.25` 惩罚）
 - `fanart_trap` / `hard_negative`：`bool`，是否为同人/二创/OC 强先验陷阱样本
+- `thinking_style`：`"auto"` | `"neutral"` | `"sharp_critical"`（启用 `sharp_critical` 时，鼓励 `<think>` 内部使用尖锐、刻薄、不留情面但有具体视觉证据支撑的批判推理，同时严惩将情绪化/口语化措辞泄漏到最终 JSON/Caption 输出中）
 - `thinking_mode` / `difficulty` / `require_json`：与第 3 节一致
+- 全局环境变量：`ENTITY_ALIASES_PATH`（全局实体别名 JSON）、`CONFUSABLE_GROUPS_PATH`（全局易混淆实体组 JSON）、`THINKING_STYLE=sharp_critical`、`JUDGE_MULTIMODAL=1`（开启多模态带图 Judge）

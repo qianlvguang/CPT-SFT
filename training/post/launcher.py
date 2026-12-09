@@ -110,6 +110,12 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
     if profile.ple_params_b > 0:
         env["PLE_CPU_OFFLOAD"] = "1" if ple_offload else "0"
         env["NGRAM_EMBEDDING_CPU_OFFLOAD"] = "1" if ple_offload else "0"
+    if args.thinking_style != "auto":
+        env["THINKING_STYLE"] = args.thinking_style
+    if args.entity_aliases_path:
+        env["ENTITY_ALIASES_PATH"] = args.entity_aliases_path
+    if args.judge_multimodal == "true":
+        env["JUDGE_MULTIMODAL"] = "1"
 
     subcmd = "rlhf" if is_rl else "sft"
     dataset_inputs = list(args.rl_dataset or []) if (is_rl and args.rl_dataset) else list(args.sft_dataset or [])
@@ -248,6 +254,11 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
             warnings.append(
                 f"IMAGE_MAX_TOKEN_NUM={image_max_tokens} > 4096 in RL increases sequence-length variance and lowers MFU."
             )
+        if args.route == "rl_gspo" and args.beta == 0.0:
+            warnings.append(
+                "Pure rl_gspo with beta=0.0 without CHORD SFT anchor risks OOD rule-matching rigidity; "
+                "consider --route rl_chord or --beta 0.01."
+            )
 
         if args.route == "rl_chord":
             if not args.sft_dataset:
@@ -348,6 +359,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--overlong-filter", default="auto", choices=("auto", "true", "false"))
     parser.add_argument("--max-completion-length", type=int, default=1024)
     parser.add_argument("--reward-funcs", nargs="+", default=["commodity_audit"])
+    parser.add_argument("--thinking-style", default="auto", choices=("auto", "neutral", "sharp_critical"))
+    parser.add_argument("--entity-aliases-path", default=None)
+    parser.add_argument("--judge-multimodal", default="false", choices=("true", "false"))
     parser.add_argument("--chord-sft-mbs", type=int, default=1)
     parser.add_argument("--chord-mu-peak", type=float, default=0.5)
     parser.add_argument("--chord-mu-valley", type=float, default=0.05)

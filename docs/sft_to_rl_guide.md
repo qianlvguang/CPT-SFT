@@ -29,9 +29,9 @@
 | **1. 非对称 IP 判定与实体门控（主轴）** | `0.38` | `no_ip` 正确拒识 `+1.0`；**二创/OC 误召回（FP）`-0.65`**；命中 `confusable_entities` 或错误实体 `-0.50`；漏放标准 IP（FN）`-0.45`；模棱两可 `-0.70`。**Wrong-Verdict Gate**：结论错时次级维度一律 `0.10×~0.15×` 封顶，彻底堵死靠写长 Caption 刷分。 |
 | **2. 指令与模板遵循** | `0.12` | JSON/标签格式合法性、`thinking_mode`、内部一致性（严禁 `has_ip=false` 却输出实体）、零控制符与 `<image>` 泄漏。 |
 | **3. 细粒度 Caption 忠实度与排他线索** | `0.24` | Precision-加权 Token F1（防注水凑长）+ `key_visual_cues` 排他细节覆盖 + **反幻觉检查**（在 `no_ip` 图中肯定提及 `forbidden_cues` 或 `confusable_entities` 触发 `-0.25`）。 |
-| **4. Think ↔ Answer 自洽与视觉核验** | `0.12` | `<think>` 末尾极性与最终结论一致校验、4 阶段视觉核验结构、软饱和推理对齐。 |
-| **5. 难度自适应 Thinking 长度** | `0.06` | 同上，乘以 `(1 - 8gram重复率)` 与 `verdict_gate`。 |
-| **6. 显式反捷径惩罚 & 组级监控** | 惩罚项 | 8-gram 复读、超长、`shortcut_fp_trap`（`-0.25`）、`caption_hallucination`（`-0.25`）；`analyze_caption_rollout_group` 实时监控 `fanart_fp_spike`、`always_uncertain_collapse`、`always_no_ip_collapse`。 |
+| **4. Think ↔ Answer 自洽与视觉核验** | `0.14` | 修复末尾静音绕过漏洞（回溯 `<think>` 结论句校验极性）；支持 `thinking_style="sharp_critical"`（仅在有具体视觉证据支撑且最终回答保持客观专业时奖励尖锐批判风格，严禁空洞吐槽）。 |
+| **5. 难度自适应 Thinking 长度** | `0.04` | 去除了下限凑字数惩罚，仅对超长冗余与 8-gram 复读做衰减。 |
+| **6. 显式反捷径惩罚 & 组级监控** | 惩罚项 | 8-gram 复读、超长、`shortcut_fp_trap`（`-0.25`）、`caption_hallucination`（`-0.25`）、`answer_tone_leak`（`-0.20`，严禁尖锐口语泄漏到最终结论/Caption）、`profanity`（`-0.25`）；`analyze_caption_rollout_group` 实时监控 `fanart_fp_spike` 等崩塌信号。 |
 
 ---
 
