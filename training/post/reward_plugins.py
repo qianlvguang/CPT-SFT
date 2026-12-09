@@ -6,12 +6,15 @@ for offline unit testing and reward telemetry without GPU/torch/swift.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 import os
 import re
 import urllib.request
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 try:
@@ -523,8 +526,10 @@ class RefJudgeOpenAIORM(ORM):
         if not base or not model:
             return RefTokenF1ORM()(completions, solution, **kwargs)
         api_key = os.environ.get("JUDGE_API_KEY", "EMPTY")
-        scores: list[float] = []
-        for c, s in zip(completions, solution):
+        max_workers = min(max(1, int(os.environ.get("JUDGE_MAX_WORKERS", "16"))), max(1, len(completions)))
+
+        def _score_one(item: tuple[str, str]) -> float:
+            c, s = item
             payload = {
                 "model": model,
                 "messages": [
@@ -546,10 +551,12 @@ class RefJudgeOpenAIORM(ORM):
                     data = json.loads(resp.read().decode("utf-8"))
                 txt = data["choices"][0]["message"]["content"].strip()
                 val = max(0.0, min(1.0, float(re.findall(r"0?\.\d+|1\.0|0|1", txt)[0])))
-                scores.append(round(val, 4))
+                return round(val, 4)
             except Exception:
-                scores.append(round(_token_f1(c, s), 4))
-        return scores
+                return round(_token_f1(c, s), 4)
+
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            return list(pool.map(_score_one, zip(completions, solution)))
 
 
 orms["commodity_audit"] = CommodityAuditORM
@@ -560,3 +567,23 @@ orms["ref_exact_or_json"] = RefExactOrJsonORM
 orms["ref_token_f1"] = RefTokenF1ORM
 orms["format_hygiene"] = FormatHygieneORM
 orms["ref_judge_openai"] = RefJudgeOpenAIORM
+
+# Auto-register sibling IP QA-Caption RL ORMs so `--external_plugins training/post/reward_plugins.py`
+# exposes both commodity_audit and ip_caption_* ORMs regardless of import mode.
+try:
+    from training.post import caption_reward_plugins as _cap_mod
+except ImportError:
+    _cap_path = Path(__file__).resolve().with_name("caption_reward_plugins.py")
+    _cap_mod = None
+    if _cap_path.is_file():
+        _spec = importlib.util.spec_from_file_location("_cpt_sft_caption_reward_plugins", _cap_path)
+        if _spec is not None and _spec.loader is not None:
+            _cap_mod = importlib.util.module_from_spec(_spec)
+            _spec.loader.exec_module(_cap_mod)
+
+if _cap_mod is not None:
+    orms["ip_caption_rl"] = _cap_mod.IPCaptionRLORM
+    orms["ip_caption_verdict"] = _cap_mod.IPCaptionVerdictORM
+    orms["ip_caption_faithfulness"] = _cap_mod.IPCaptionFaithfulnessORM
+    orms["ip_caption_reasoning_think"] = _cap_mod.IPCaptionReasoningThinkORM
+    orms["ip_caption_judge_openai"] = _cap_mod.IPCaptionJudgeOpenAIORM

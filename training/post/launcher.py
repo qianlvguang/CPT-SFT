@@ -93,12 +93,17 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
     gbs = args.gbs if args.gbs is not None else topo.global_batch_size
 
     cuda_devs = args.cuda_visible_devices or ("0,1,2,3" if gpus == 4 else "0,1,2,3,4,5,6,7")
+    image_max_tokens = (
+        int(args.image_max_token_num)
+        if args.image_max_token_num is not None
+        else (4096 if is_rl else 16384)
+    )
     env: dict[str, str] = {
         "CUDA_VISIBLE_DEVICES": cuda_devs,
         "NPROC_PER_NODE": str(gpus),
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "CUDA_DEVICE_MAX_CONNECTIONS": "1",
-        "IMAGE_MAX_TOKEN_NUM": "16384",
+        "IMAGE_MAX_TOKEN_NUM": str(image_max_tokens),
         "VIDEO_MAX_TOKEN_NUM": "128",
         "FPS_MAX_FRAMES": "16",
     }
@@ -129,6 +134,8 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
     if target_regex:
         cmd.extend(["--target_regex", target_regex])
 
+    recompute_gran = topo.recompute_granularity if args.recompute_granularity == "auto" else args.recompute_granularity
+
     cmd.extend([
         "--freeze_llm", "false",
         "--freeze_vit", "true" if freeze_vit else "false",
@@ -138,7 +145,6 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
         "--context_parallel_size", str(cp),
         "--sequence_parallel", "true" if seq_parallel else "false",
         "--use_distributed_optimizer", "true",
-        "--recompute_granularity", topo.recompute_granularity,
         "--attention_backend", "flash",
         "--gradient_accumulation_fusion", "false",
         "--max_length", str(args.max_length),
@@ -151,6 +157,20 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
         "--save_total_limit", str(args.save_total_limit),
         "--logging_steps", str(args.logging_steps),
     ])
+    if recompute_gran != "none":
+        cmd.extend(["--recompute_granularity", recompute_gran])
+        if recompute_gran == "full" and topo.recompute_method:
+            cmd.extend(["--recompute_method", topo.recompute_method])
+            if topo.recompute_num_layers is not None:
+                cmd.extend(["--recompute_num_layers", str(topo.recompute_num_layers)])
+    if args.overlap_comm == "true":
+        cmd.extend([
+            "--overlap_grad_reduce", "true",
+            "--overlap_param_gather", "true",
+            "--cross_entropy_loss_fusion", "true",
+        ])
+    if args.padding_free == "true":
+        cmd.extend(["--padding_free", "true"])
     if first_pp_layers is not None:
         cmd.extend(["--decoder_first_pipeline_num_layers", str(first_pp_layers)])
     if profile.num_experts > 0:
@@ -163,19 +183,72 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
         ])
 
     if is_rl:
-        plugin_path = str(REPO_ROOT / "training" / "post" / "reward_plugins.py")
+        plugin_path = (
+            str(Path(args.reward_plugin).resolve())
+            if args.reward_plugin
+            else str(REPO_ROOT / "training" / "post" / "reward_plugins.py")
+        )
+        is_level = "token" if args.rl_algo == "grpo" else "sequence"
+        vllm_mem = (
+            args.vllm_gpu_memory_utilization
+            if args.vllm_gpu_memory_utilization is not None
+            else (0.45 if args.vllm_mode == "colocate" else 0.85)
+        )
+        vllm_tp = args.vllm_tensor_parallel_size if args.vllm_tensor_parallel_size is not None else max(1, tp)
+        vllm_max_len = args.vllm_max_model_len if args.vllm_max_model_len is not None else args.max_length
+        async_gen = _parse_bool_override(args.async_generate, args.vllm_mode == "server")
+        dyn_sample = _parse_bool_override(args.dynamic_sample, args.rl_algo == "gspo_dapo")
+        overlong_filter = _parse_bool_override(args.overlong_filter, args.rl_algo == "gspo_dapo")
+
         cmd.extend([
             "--rlhf_type", "grpo",
-            "--importance_sampling_level", "sequence",
+            "--importance_sampling_level", is_level,
+            "--beta", f"{args.beta:g}",
+            "--num_iterations", str(args.num_iterations),
             "--external_plugins", plugin_path,
             "--reward_funcs", *args.reward_funcs,
             "--use_vllm", "true",
             "--vllm_mode", args.vllm_mode,
+            "--vllm_gpu_memory_utilization", f"{vllm_mem:g}",
+            "--vllm_tensor_parallel_size", str(vllm_tp),
+            "--vllm_max_model_len", str(vllm_max_len),
             "--num_generations", str(args.num_generations),
             "--max_completion_length", str(args.max_completion_length),
         ])
+        if args.vllm_mode == "colocate":
+            sleep_lvl = args.sleep_level if args.sleep_level is not None else 1
+            if sleep_lvl > 0:
+                cmd.extend(["--sleep_level", str(sleep_lvl)])
         if args.vllm_mode == "server":
             cmd.extend(["--vllm_server_port", str(args.vllm_server_port)])
+            if async_gen:
+                cmd.extend(["--async_generate", "true"])
+
+        eps = args.epsilon if args.epsilon is not None else (0.2 if args.rl_algo == "gspo_dapo" else None)
+        eps_hi = args.epsilon_high if args.epsilon_high is not None else (0.28 if args.rl_algo == "gspo_dapo" else None)
+        if eps is not None:
+            cmd.extend(["--epsilon", f"{eps:g}"])
+        if eps_hi is not None:
+            cmd.extend(["--epsilon_high", f"{eps_hi:g}"])
+        if dyn_sample:
+            cmd.extend(["--dynamic_sample", "true", "--max_resample_times", str(args.max_resample_times)])
+        if overlong_filter:
+            cmd.extend(["--overlong_filter", "true"])
+
+        if args.vllm_mode == "colocate" and gpus == 8 and args.max_completion_length >= 1024:
+            warnings.append(
+                "RL colocate with max_completion_length>=1024 causes rollout/train GPU utilization sawtooth; "
+                "consider --vllm-mode server --async-generate true for higher steady MFU."
+            )
+        if profile.num_experts > 0 and args.rl_algo == "grpo":
+            warnings.append(
+                "Token-level GRPO on MoE risks routing instability; prefer --rl-algo gspo or gspo_dapo."
+            )
+        if image_max_tokens > 4096:
+            warnings.append(
+                f"IMAGE_MAX_TOKEN_NUM={image_max_tokens} > 4096 in RL increases sequence-length variance and lowers MFU."
+            )
+
         if args.route == "rl_chord":
             if not args.sft_dataset:
                 raise ValueError("--route rl_chord requires --sft-dataset for --chord_sft_dataset")
@@ -252,9 +325,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--save-steps", type=int, default=64)
     parser.add_argument("--save-total-limit", type=int, default=4)
     parser.add_argument("--logging-steps", type=int, default=5)
+    parser.add_argument("--rl-algo", default="gspo", choices=("gspo", "gspo_dapo", "grpo"))
+    parser.add_argument("--reward-plugin", default=None)
+    parser.add_argument("--image-max-token-num", type=int, default=None)
+    parser.add_argument("--recompute-granularity", default="auto", choices=("auto", "none", "selective", "full"))
+    parser.add_argument("--padding-free", default="true", choices=("true", "false"))
+    parser.add_argument("--overlap-comm", default="true", choices=("true", "false"))
     parser.add_argument("--vllm-mode", default="colocate", choices=("colocate", "server"))
     parser.add_argument("--vllm-server-port", type=int, default=8000)
+    parser.add_argument("--vllm-gpu-memory-utilization", type=float, default=None)
+    parser.add_argument("--vllm-tensor-parallel-size", type=int, default=None)
+    parser.add_argument("--vllm-max-model-len", type=int, default=None)
+    parser.add_argument("--sleep-level", type=int, default=None, choices=(0, 1, 2))
+    parser.add_argument("--async-generate", default="auto", choices=("auto", "true", "false"))
     parser.add_argument("--num-generations", type=int, default=4)
+    parser.add_argument("--num-iterations", type=int, default=1)
+    parser.add_argument("--beta", type=float, default=0.0)
+    parser.add_argument("--epsilon", type=float, default=None)
+    parser.add_argument("--epsilon-high", type=float, default=None)
+    parser.add_argument("--dynamic-sample", default="auto", choices=("auto", "true", "false"))
+    parser.add_argument("--max-resample-times", type=int, default=3)
+    parser.add_argument("--overlong-filter", default="auto", choices=("auto", "true", "false"))
     parser.add_argument("--max-completion-length", type=int, default=1024)
     parser.add_argument("--reward-funcs", nargs="+", default=["commodity_audit"])
     parser.add_argument("--chord-sft-mbs", type=int, default=1)

@@ -53,3 +53,31 @@
 - `visual_present`：`bool`，图像中是否真实存在目标实体/侵权视觉证据
 - `image_text_conflict`：`bool`，是否为图文冲突/强文本先验陷阱样本
 - `hard_negative`：`bool` / `conflict_type`：`str`
+
+---
+
+## 4. 线上 QA-Caption RL 任务格式与 `meta` 字段（`ip_caption_rl`）
+
+`ip_caption_rl` 奖励插件同时兼容 **JSON** 与 **中文/英文标签化文本**（见 [`schema/examples/sft_ip_caption_example.jsonl`](examples/sft_ip_caption_example.jsonl)），推荐结构如下：
+
+```text
+<think>
+1. 主体与画风：...
+2. 细粒度特征（发饰/瞳色/服饰结构/纹样）：...
+3. 核对与排除（对比易混淆 IP 排他特征）：...
+4. 结论：...
+</think>
+{"has_ip": true, "entities": ["艾米莉亚", "Re:Zero"], "caption": "二次元插画风格的银白长发精灵耳少女，左鬓角佩戴绿色花朵与白色发饰，紫眸，身着紫白配色蕾丝礼服与紫色菱形胸针。"}
+```
+
+标签化纯文本同样支持（例如 `有无IP: 无明显IP\nIP实体: 无\n细粒度描述: ...`），解析器会先剥离否定短语再判别极性，避免 `"不包含已知IP"` 被误判为正例。
+
+### `meta` 可选增强字段（用于防二创误召回与防 Caption 编造）
+- `has_ip` / `verdict`：`bool` 或 `"has_ip"` / `"no_ip"` / `"uncertain"`
+- `entities`：`list[str]`，标准 IP/角色实体列表
+- `entity_aliases`：`dict[str, list[str]]` 或 `list[list[str]]`，实体别名同义表
+- `confusable_entities`：`list[str]`，高相似度易混淆 IP/角色（命中误召回或无 IP 时在 caption 中肯定提及触发重罚）
+- `key_visual_cues`：`list[str]`，必须核对到的排他性细粒度视觉线索
+- `forbidden_cues`：`list[str]`，图中不存在的禁止幻觉线索（若在 caption 中肯定出现触发 `-0.25` 惩罚）
+- `fanart_trap` / `hard_negative`：`bool`，是否为同人/二创/OC 强先验陷阱样本
+- `thinking_mode` / `difficulty` / `require_json`：与第 3 节一致
