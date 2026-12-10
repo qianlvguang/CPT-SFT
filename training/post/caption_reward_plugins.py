@@ -17,11 +17,13 @@ telemetry, and registers into `swift.plugin.orm.orms` when `ms-swift` is install
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import math
 import mimetypes
 import os
 import re
+import sys
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -36,6 +38,8 @@ except ImportError:  # pragma: no cover - offline/unit-test fallback
             raise NotImplementedError
 
     orms: dict[str, type[ORM]] = {}
+
+REWARD_VERSION = "ip_caption_rl/4.3.0-tiered"
 
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.S | re.I)
 _CTRL_TOKEN_RE = re.compile(r"<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>|<image>", re.I)
@@ -300,11 +304,37 @@ def _ngram_repetition_ratio(text: str, n: int = 8) -> float:
     return max(0.0, 1.0 - unique / max(1, len(grams)))
 
 
+def _load_reward_guard() -> Any:
+    if "training.post.reward_guard" in sys.modules:
+        return sys.modules["training.post.reward_guard"]
+    if "_cpt_sft_reward_guard" in sys.modules:
+        return sys.modules["_cpt_sft_reward_guard"]
+    try:
+        from training.post import reward_guard as _rg
+        return _rg
+    except ImportError:
+        rg_path = Path(__file__).resolve().with_name("reward_guard.py")
+        if not rg_path.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location("_cpt_sft_reward_guard", rg_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_cpt_sft_reward_guard"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+
 def _split_think_and_answer(text: str) -> tuple[str, str, bool, bool]:
     """Returns (think_text, answer_text, has_think, is_balanced)."""
     s = str(text or "")
     open_cnt = len(re.findall(r"<think>", s, re.I))
     close_cnt = len(re.findall(r"</think>", s, re.I))
+    if open_cnt == 0 and close_cnt == 1:
+        idx = s.lower().find("</think>")
+        think = s[:idx].strip()
+        ans = s[idx + len("</think>") :].strip()
+        return think, ans, True, True
     balanced = open_cnt == close_cnt
     if open_cnt == 0 and close_cnt == 0:
         return "", s.strip(), False, True
@@ -831,10 +861,33 @@ def score_ip_caption_detail(
         + 0.08 * (1.0 if verdict_gate >= 0.999 else 0.0)
         + total_penalties
     )
-    final_score = max(-1.0, min(1.0, round(raw_score, 4)))
+
+    format_fail = (pv == "unknown") or (require_json and not pred["is_json"])
+    if format_fail:
+        tier = 0
+        verdict_score = -1.0
+        verdict_gate = 0.0
+        final_score = round(
+            -1.0
+            + 0.04 * float(pred["is_json"])
+            + 0.03 * float(pred["explicit_verdict"])
+            + 0.02 * float(_estimate_tokens(pred_cap) >= 5)
+            + 0.01 * float(think_balanced and t_mode_score == 1.0),
+            4,
+        )
+    else:
+        tier = 1
+        final_score = max(-0.85, min(1.0, round(raw_score, 4)))
 
     return {
         "score": final_score,
+        "tier": tier,
+        "format_fail": format_fail,
+        "reward_version": REWARD_VERSION,
+        "is_fp": gv == "no_ip" and pv == "has_ip",
+        "is_fn": gv == "has_ip" and pv in ("no_ip", "uncertain"),
+        "is_entity_confusion": gv == "has_ip" and pv == "has_ip" and bool(gold["entities"]) and entity_f1 == 0.0,
+        "is_exact_match": tier == 1 and verdict_gate >= 0.999,
         "pred_verdict": pv,
         "gold_verdict": gv,
         "pred_entities": pred["entities"],
@@ -883,11 +936,14 @@ def analyze_caption_rollout_group(details: list[dict[str, Any]]) -> dict[str, An
     )
     flip_rate = sum(1 for d in details if d["penalties"]["contradiction"] < 0) / n
     hallucination_rate = sum(1 for d in details if d["penalties"]["caption_hallucination"] < 0) / n
+    format_fail_rate = sum(1 for d in details if d.get("format_fail")) / n
     mean_think_tok = sum(d["think_tokens"] for d in details) / n
 
     alerts: list[str] = []
     if std_s < 1e-6:
         alerts.append("zero_advantage_group")
+    if format_fail_rate > 0.50:
+        alerts.append("format_collapse")
     if uncertain_rate > 0.40:
         alerts.append("always_uncertain_collapse")
     if no_ip_fp_rate > 0.25 or (pred_has_ip_rate - gold_has_ip_rate) > 0.25:
@@ -909,6 +965,7 @@ def analyze_caption_rollout_group(details: list[dict[str, Any]]) -> dict[str, An
         "no_ip_fp_rate": round(no_ip_fp_rate, 4),
         "flip_rate": round(flip_rate, 4),
         "hallucination_rate": round(hallucination_rate, 4),
+        "format_fail_rate": round(format_fail_rate, 4),
         "mean_think_tokens": round(mean_think_tok, 1),
         "alerts": alerts,
     }
@@ -927,14 +984,76 @@ def _encode_image_data_url(img_path: str) -> str | None:
         return None
 
 
+def _batch_fp_metrics(details: list[dict[str, Any]]) -> dict[str, float]:
+    no_ip_items = [d for d in details if d["gold_verdict"] == "no_ip"]
+    has_ip_items = [d for d in details if d["gold_verdict"] == "has_ip"]
+    fp_rate = round(sum(1 for d in no_ip_items if d.get("is_fp")) / len(no_ip_items), 4) if no_ip_items else 0.0
+    fn_rate = round(sum(1 for d in has_ip_items if d.get("is_fn")) / len(has_ip_items), 4) if has_ip_items else 0.0
+    ent_conf = (
+        round(sum(1 for d in has_ip_items if d.get("is_entity_confusion")) / len(has_ip_items), 4)
+        if has_ip_items
+        else 0.0
+    )
+    return {"fp_rate": fp_rate, "fn_rate": fn_rate, "entity_confusion_rate": ent_conf}
+
+
 class IPCaptionRLORM(ORM):
     def __call__(self, completions: list[str], solution: list[str], **kwargs: Any) -> list[float]:
         metas = kwargs.get("meta") or [{} for _ in completions]
         prompts = kwargs.get("prompts") or [None for _ in completions]
-        return [
-            score_ip_caption_detail(c, s, meta=m if isinstance(m, dict) else {}, prompt=p)["score"]
+        details = [
+            score_ip_caption_detail(c, s, meta=m if isinstance(m, dict) else {}, prompt=p)
             for c, s, m, p in zip(completions, solution, metas, prompts)
         ]
+        scores = [d["score"] for d in details]
+        rg = _load_reward_guard()
+        if rg is not None:
+            g_keys = list(solution)
+            v_scores = [d["verdict_score"] for d in details]
+            rg.get_reward_guard().observe(
+                "ip_caption_rl",
+                scores,
+                [_estimate_tokens(c) for c in completions],
+                [d["format_fail"] for d in details],
+                group_keys=g_keys,
+                verdict_scores=v_scores,
+                extra_metrics=_batch_fp_metrics(details),
+            )
+            return rg.apply_deadband(scores, group_keys=g_keys, verdict_scores=v_scores)
+        return scores
+
+
+class IPFPSuppressORM(ORM):
+    """FP-Suppression ORM: keeps Tier 0/1 & anti-hallucination guards, auto-flattens verdict-flat groups."""
+
+    def __call__(self, completions: list[str], solution: list[str], **kwargs: Any) -> list[float]:
+        metas = kwargs.get("meta") or [{} for _ in completions]
+        prompts = kwargs.get("prompts") or [None for _ in completions]
+        details = [
+            score_ip_caption_detail(c, s, meta=m if isinstance(m, dict) else {}, prompt=p)
+            for c, s, m, p in zip(completions, solution, metas, prompts)
+        ]
+        scores = [d["score"] for d in details]
+        rg = _load_reward_guard()
+        if rg is not None:
+            g_keys = list(solution)
+            v_scores = [d["verdict_score"] for d in details]
+            rg.get_reward_guard().observe(
+                "ip_fp_suppress",
+                scores,
+                [_estimate_tokens(c) for c in completions],
+                [d["format_fail"] for d in details],
+                group_keys=g_keys,
+                verdict_scores=v_scores,
+                extra_metrics=_batch_fp_metrics(details),
+            )
+            return rg.apply_deadband(
+                scores,
+                group_keys=g_keys,
+                verdict_scores=v_scores,
+                verdict_flat_deadband_override=1.0,
+            )
+        return scores
 
 
 class IPCaptionVerdictORM(ORM):
@@ -983,10 +1102,12 @@ class IPCaptionJudgeOpenAIORM(ORM):
         use_mm = os.environ.get("JUDGE_MULTIMODAL", "0") == "1"
         max_workers = min(max(1, int(os.environ.get("JUDGE_MAX_WORKERS", "16"))), max(1, len(completions)))
 
-        def _score_one(item: tuple[str, str, Any, Any]) -> float:
+        def _score_one(item: tuple[str, str, Any, Any]) -> tuple[float, float, bool]:
             c, s, m, imgs = item
             meta_d = m if isinstance(m, dict) else {}
             d = score_ip_caption_detail(c, s, meta=meta_d)
+            if d["tier"] == 0:
+                return d["score"], d["verdict_score"], d["format_fail"]
             _, pred_ans, _, _ = _split_think_and_answer(c)
             _, gold_ans, _, _ = _split_think_and_answer(s)
             pred_cap = _parse_caption_payload(pred_ans)["caption"] or pred_ans
@@ -1043,13 +1164,30 @@ class IPCaptionJudgeOpenAIORM(ORM):
                 + 0.08 * (1.0 if d["verdict_gate"] >= 0.999 else 0.0)
                 + penalties_sum
             )
-            return max(-1.0, min(1.0, round(raw_score, 4)))
+            return max(-0.85, min(1.0, round(raw_score, 4))), d["verdict_score"], d["format_fail"]
 
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            return list(pool.map(_score_one, zip(completions, solution, metas, images_list)))
+            results = list(pool.map(_score_one, zip(completions, solution, metas, images_list)))
+        scores = [r[0] for r in results]
+        v_scores = [r[1] for r in results]
+        fmt_fails = [r[2] for r in results]
+        rg = _load_reward_guard()
+        if rg is not None:
+            g_keys = list(solution)
+            rg.get_reward_guard().observe(
+                "ip_caption_judge_openai",
+                scores,
+                [_estimate_tokens(c) for c in completions],
+                fmt_fails,
+                group_keys=g_keys,
+                verdict_scores=v_scores,
+            )
+            return rg.apply_deadband(scores, group_keys=g_keys, verdict_scores=v_scores)
+        return scores
 
 
 orms["ip_caption_rl"] = IPCaptionRLORM
+orms["ip_fp_suppress"] = IPFPSuppressORM
 orms["ip_caption_verdict"] = IPCaptionVerdictORM
 orms["ip_caption_faithfulness"] = IPCaptionFaithfulnessORM
 orms["ip_caption_reasoning_think"] = IPCaptionReasoningThinkORM

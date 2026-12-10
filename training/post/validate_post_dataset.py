@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -91,6 +92,22 @@ def _validate_split(paths: list[Path], mode: str) -> tuple[list[dict[str, Any]],
                 if n_ph != len(images):
                     errors.append({"file": str(path), "line": line_no, "code": "image_placeholder_mismatch", "detail": f"<image>={n_ph} != images={len(images)}"})
                 prompt_hashes.add(_prompt_hash(prompt_msgs))
+
+                meta = row.get("meta")
+                if isinstance(meta, dict) and meta.get("require_json") is True:
+                    final_txt = str(msgs[-1].get("content", "")) if mode == "sft" else str(row.get("solution", ""))
+                    if "</think>" in final_txt.lower():
+                        idx = final_txt.lower().rfind("</think>")
+                        final_txt = final_txt[idx + len("</think>") :]
+                    jm = re.search(r"\{.*\}", final_txt, re.S)
+                    valid_json_obj = False
+                    if jm:
+                        try:
+                            valid_json_obj = isinstance(json.loads(jm.group(0)), dict)
+                        except json.JSONDecodeError:
+                            valid_json_obj = False
+                    if not valid_json_obj:
+                        errors.append({"file": str(path), "line": line_no, "code": "solution_contract_mismatch", "detail": "meta.require_json=true but final output has no valid JSON object"})
 
     return errors, {
         "rows_total": total,

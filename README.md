@@ -9,10 +9,7 @@
 
 ## 两阶段训练架构
 - **Stage 1 — 知识注入 CPT（`training/cpt/run_cpt.sh`）**：基于 `megatron pt` + 分模型 LoRA 挂载预设，支持 `adam` / `dist_muon`、WSD 调度、PLE 卸载/门控微调及 Router 护栏。目标格式见 [`schema/cpt_data_format.md`](schema/cpt_data_format.md)。
-- **Stage 2 — 可切换后训练 `SFT ⇄ RL`（`training/post/run_post.sh`）**：对同一份原始 SFT 数据一键切换：
-  - `--route sft`：`megatron sft` + LoRA
-  - `--route rl_gspo`：自动将 SFT 数据 RL 化（`sft_to_rl.py`）并运行 `megatron rlhf --rlhf_type grpo --importance_sampling_level sequence`（GSPO）
-  - `--route rl_chord`：GSPO + `--chord_sft_dataset` 动态融合，解决纯 CPT 后冷启动格式问题；内置 6 维反钻漏洞商品审核奖励插件 [`training/post/reward_plugins.py`](training/post/reward_plugins.py)
+- **Stage 2 — 可切换后训练 `SFT ⇄ RL`（`training/post/run_post.sh`）**：内置 `--recipe` 场景预设（`sft_coldstart` / `ip_fp_suppress` / `ip_caption_full` / `ood_rule_audit`），支持 `GSPO-DAPO + CHORD`、离线景观门禁（`reward_preflight.py`）、Pass@K 边界筛选（`filter_rl_boundary.py`）、运行时崩塌熔断（`reward_guard.py`）与 Pareto 选档评估（`eval_caption_rl.py`）。详见 [`docs/sft_to_rl_guide.md`](docs/sft_to_rl_guide.md)。
 
 ## 快速验证（离线 Dry-Run）
 ```bash

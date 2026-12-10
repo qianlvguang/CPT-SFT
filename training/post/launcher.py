@@ -17,7 +17,46 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from training.common.profiles import resolve_model_profile, validate_topology_and_lora
+from training.post.reward_preflight import run_reward_preflight
+from training.post.rl_recipes import list_post_recipes, resolve_post_recipe
 from training.post.sft_to_rl import convert_sft_jsonl_to_rl
+
+
+def _apply_recipe_and_defaults(args: argparse.Namespace) -> argparse.Namespace:
+    """Resolves explicit CLI args -> --recipe preset -> legacy defaults."""
+    recipe = resolve_post_recipe(args.recipe) if getattr(args, "recipe", None) else None
+    if getattr(args, "route", None) is None:
+        if recipe is not None:
+            args.route = recipe.route
+        else:
+            raise ValueError("Provide --route or --recipe.")
+    if getattr(args, "rl_algo", None) is None:
+        args.rl_algo = recipe.rl_algo if recipe is not None else "gspo"
+    if getattr(args, "reward_funcs", None) is None:
+        args.reward_funcs = list(recipe.reward_funcs) if (recipe is not None and recipe.reward_funcs) else ["commodity_audit"]
+    if getattr(args, "thinking_style", None) is None:
+        args.thinking_style = recipe.thinking_style if recipe is not None else "auto"
+    if getattr(args, "verdict_flat_deadband", None) is None and recipe is not None:
+        args.verdict_flat_deadband = recipe.verdict_flat_deadband
+    if getattr(args, "chord_mu_peak", None) is None:
+        args.chord_mu_peak = recipe.chord_mu_peak if recipe is not None else 0.5
+    if getattr(args, "chord_mu_valley", None) is None:
+        args.chord_mu_valley = recipe.chord_mu_valley if recipe is not None else 0.05
+    if getattr(args, "chord_mu_decay_steps", None) is None:
+        args.chord_mu_decay_steps = recipe.chord_mu_decay_steps if recipe is not None else 100
+    if getattr(args, "save_steps", None) is None:
+        args.save_steps = recipe.save_steps if recipe is not None else 64
+    if getattr(args, "save_total_limit", None) is None:
+        args.save_total_limit = recipe.save_total_limit if recipe is not None else 4
+    if getattr(args, "image_max_token_num", None) is None and recipe is not None:
+        args.image_max_token_num = recipe.image_max_token_num
+    if getattr(args, "reward_guard_abort", None) is None:
+        args.reward_guard_abort = "true" if (recipe is not None and recipe.reward_guard_abort) else "false"
+    if getattr(args, "reward_guard_patience", None) is None and recipe is not None:
+        args.reward_guard_patience = recipe.reward_guard_patience
+    if getattr(args, "reward_telemetry_path", None) is None and recipe is not None and recipe.auto_telemetry:
+        args.reward_telemetry_path = str(Path(args.output_dir) / "reward_telemetry.jsonl")
+    return args
 from training.post.validate_post_dataset import validate_post_jsonl
 
 
@@ -28,6 +67,7 @@ def _parse_bool_override(val: str, default: bool) -> bool:
 
 
 def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
+    args = _apply_recipe_and_defaults(args)
     profile = resolve_model_profile(args.model_family)
     gpus = int(args.gpus)
     if gpus not in profile.topologies:
@@ -116,6 +156,14 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
         env["ENTITY_ALIASES_PATH"] = args.entity_aliases_path
     if args.judge_multimodal == "true":
         env["JUDGE_MULTIMODAL"] = "1"
+    if args.reward_guard_abort == "true":
+        env["REWARD_GUARD_ABORT"] = "1"
+    if args.reward_guard_patience is not None:
+        env["REWARD_GUARD_PATIENCE"] = str(args.reward_guard_patience)
+    if args.reward_telemetry_path:
+        env["REWARD_TELEMETRY_PATH"] = args.reward_telemetry_path
+    if args.verdict_flat_deadband is not None:
+        env["REWARD_VERDICT_FLAT_DEADBAND"] = f"{args.verdict_flat_deadband:g}"
 
     subcmd = "rlhf" if is_rl else "sft"
     dataset_inputs = list(args.rl_dataset or []) if (is_rl and args.rl_dataset) else list(args.sft_dataset or [])
@@ -259,6 +307,21 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
                 "Pure rl_gspo with beta=0.0 without CHORD SFT anchor risks OOD rule-matching rigidity; "
                 "consider --route rl_chord or --beta 0.01."
             )
+        if args.route == "rl_gspo":
+            warnings.append(
+                "rl_gspo has no SFT anchor: if the policy was not SFT'd on the exact RL output contract, "
+                "expect format collapse; prefer --route rl_chord."
+            )
+        if args.save_steps > 256:
+            warnings.append(
+                f"RL save_steps={args.save_steps} > 256: an early healthy window can be lost "
+                "(Caption-RL postmortem lost iters 180-400); use <=200 with a larger --save-total-limit."
+            )
+        if args.vllm_mode == "colocate" and args.vllm_gpu_memory_utilization is not None and args.vllm_gpu_memory_utilization < 0.35:
+            warnings.append(
+                f"vllm_gpu_memory_utilization={args.vllm_gpu_memory_utilization:g} < 0.35 in colocate "
+                "starves vLLM KV cache / rollout throughput; launcher default 0.45."
+            )
 
         if args.route == "rl_chord":
             if not args.sft_dataset:
@@ -291,6 +354,7 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
         cmd.extend(args.extra_args)
 
     return {
+        "recipe": getattr(args, "recipe", None),
         "route": args.route,
         "model_family": profile.family_id,
         "gpus": gpus,
@@ -303,9 +367,11 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Stage 2 Post-Training Launcher (SFT | RL-GSPO | RL-CHORD)")
-    parser.add_argument("--route", required=True, choices=("sft", "rl_gspo", "rl_chord"))
+    parser.add_argument("--recipe", default=None, help="Scenario recipe preset (see --list-recipes)")
+    parser.add_argument("--list-recipes", action="store_true")
+    parser.add_argument("--route", default=None, choices=("sft", "rl_gspo", "rl_chord"))
     parser.add_argument("--model-family", default="qwen35_27b")
-    parser.add_argument("--model", required=True)
+    parser.add_argument("--model", default=None)
     parser.add_argument("--sft-dataset", nargs="*", default=None)
     parser.add_argument("--rl-dataset", nargs="*", default=None)
     parser.add_argument("--output-dir", default="./output/post")
@@ -333,10 +399,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-length", type=int, default=8192)
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--epochs", type=int, default=1)
-    parser.add_argument("--save-steps", type=int, default=64)
-    parser.add_argument("--save-total-limit", type=int, default=4)
+    parser.add_argument("--save-steps", type=int, default=None)
+    parser.add_argument("--save-total-limit", type=int, default=None)
     parser.add_argument("--logging-steps", type=int, default=5)
-    parser.add_argument("--rl-algo", default="gspo", choices=("gspo", "gspo_dapo", "grpo"))
+    parser.add_argument("--rl-algo", default=None, choices=("gspo", "gspo_dapo", "grpo"))
     parser.add_argument("--reward-plugin", default=None)
     parser.add_argument("--image-max-token-num", type=int, default=None)
     parser.add_argument("--recompute-granularity", default="auto", choices=("auto", "none", "selective", "full"))
@@ -358,14 +424,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-resample-times", type=int, default=3)
     parser.add_argument("--overlong-filter", default="auto", choices=("auto", "true", "false"))
     parser.add_argument("--max-completion-length", type=int, default=1024)
-    parser.add_argument("--reward-funcs", nargs="+", default=["commodity_audit"])
-    parser.add_argument("--thinking-style", default="auto", choices=("auto", "neutral", "sharp_critical"))
+    parser.add_argument("--reward-funcs", nargs="+", default=None)
+    parser.add_argument("--thinking-style", default=None, choices=("auto", "neutral", "sharp_critical"))
     parser.add_argument("--entity-aliases-path", default=None)
     parser.add_argument("--judge-multimodal", default="false", choices=("true", "false"))
+    parser.add_argument("--skip-reward-preflight", action="store_true")
+    parser.add_argument("--preflight-samples", type=int, default=108)
+    parser.add_argument("--preflight-min-gold-echo", type=float, default=0.5)
+    parser.add_argument("--reward-guard-abort", default=None, choices=("true", "false"))
+    parser.add_argument("--reward-guard-patience", type=int, default=None)
+    parser.add_argument("--reward-telemetry-path", default=None)
+    parser.add_argument("--verdict-flat-deadband", type=float, default=None)
     parser.add_argument("--chord-sft-mbs", type=int, default=1)
-    parser.add_argument("--chord-mu-peak", type=float, default=0.5)
-    parser.add_argument("--chord-mu-valley", type=float, default=0.05)
-    parser.add_argument("--chord-mu-decay-steps", type=int, default=100)
+    parser.add_argument("--chord-mu-peak", type=float, default=None)
+    parser.add_argument("--chord-mu-valley", type=float, default=None)
+    parser.add_argument("--chord-mu-decay-steps", type=int, default=None)
     parser.add_argument("--emit-merge-cmd", action="store_true")
     parser.add_argument("--cpt-adapter", default="")
     parser.add_argument("--merged-model-dir", default="")
@@ -380,8 +453,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.list_recipes:
+        print(json.dumps(list_post_recipes(), ensure_ascii=False, indent=2))
+        return 0
     if args.extra_args and args.extra_args[0] == "--":
         args.extra_args = args.extra_args[1:]
+    if not args.model:
+        print("[ERROR] --model is required.", file=sys.stderr)
+        return 2
+    args = _apply_recipe_and_defaults(args)
     if not args.sft_dataset and not args.rl_dataset:
         print("[ERROR] Provide --sft-dataset or --rl-dataset.", file=sys.stderr)
         return 2
@@ -401,6 +481,23 @@ def main(argv: list[str] | None = None) -> int:
     plan = build_post_plan(args)
     if args.route in ("rl_gspo", "rl_chord") and args.sft_dataset and not args.rl_dataset and (args.launch or args.validate_data):
         convert_sft_jsonl_to_rl([Path(p) for p in args.sft_dataset], Path(args.output_dir) / "rl_converted_dataset.jsonl")
+
+    if args.route in ("rl_gspo", "rl_chord") and (args.launch or args.validate_data) and not args.skip_reward_preflight:
+        rl_paths = (
+            [Path(p) for p in args.rl_dataset]
+            if args.rl_dataset
+            else [Path(args.output_dir) / "rl_converted_dataset.jsonl"]
+        )
+        pf_rep = run_reward_preflight(
+            rl_paths,
+            args.reward_funcs,
+            samples=args.preflight_samples,
+            min_gold_echo=args.preflight_min_gold_echo,
+        )
+        if not pf_rep["ok"]:
+            print(json.dumps(pf_rep, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 1
+        print("[PREFLIGHT] ok", file=sys.stderr)
 
     for w in plan["warnings"]:
         print(f"[WARN] {w}", file=sys.stderr)

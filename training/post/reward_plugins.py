@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import sys
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +26,8 @@ except ImportError:  # pragma: no cover - offline/unit-test fallback
             raise NotImplementedError
 
     orms: dict[str, type[ORM]] = {}
+
+REWARD_VERSION = "commodity_audit/4.3.0-tiered"
 
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.S | re.I)
 _CTRL_TOKEN_RE = re.compile(r"<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>", re.I)
@@ -93,11 +96,37 @@ def _ngram_repetition_ratio(text: str, n: int = 8) -> float:
     return max(0.0, 1.0 - unique / max(1, len(grams)))
 
 
+def _load_reward_guard() -> Any:
+    if "training.post.reward_guard" in sys.modules:
+        return sys.modules["training.post.reward_guard"]
+    if "_cpt_sft_reward_guard" in sys.modules:
+        return sys.modules["_cpt_sft_reward_guard"]
+    try:
+        from training.post import reward_guard as _rg
+        return _rg
+    except ImportError:
+        rg_path = Path(__file__).resolve().with_name("reward_guard.py")
+        if not rg_path.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location("_cpt_sft_reward_guard", rg_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_cpt_sft_reward_guard"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+
 def _split_think_and_answer(text: str) -> tuple[str, str, bool, bool]:
     """Returns (think_text, answer_text, has_think, is_balanced)."""
     s = str(text or "")
     open_cnt = len(re.findall(r"<think>", s, re.I))
     close_cnt = len(re.findall(r"</think>", s, re.I))
+    if open_cnt == 0 and close_cnt == 1:
+        idx = s.lower().find("</think>")
+        think = s[:idx].strip()
+        ans = s[idx + len("</think>") :].strip()
+        return think, ans, True, True
     balanced = open_cnt == close_cnt
     if open_cnt == 0 and close_cnt == 0:
         return "", s.strip(), False, True
@@ -132,6 +161,7 @@ def _parse_audit_payload(answer: str) -> dict[str, Any]:
     """Parses JSON or labeled audit output into normalized fields."""
     out: dict[str, Any] = {
         "is_json": False,
+        "has_verdict_key": False,
         "verdict": "unknown",
         "entities": [],
         "rules": [],
@@ -148,6 +178,7 @@ def _parse_audit_payload(answer: str) -> dict[str, Any]:
                 out["is_json"] = True
                 out["json_obj"] = obj
                 v_raw = obj.get("verdict") or obj.get("decision") or obj.get("label") or obj.get("结论") or obj.get("判定") or ""
+                out["has_verdict_key"] = any(k in obj and obj[k] is not None for k in ("verdict", "decision", "label", "结论", "判定"))
                 out["verdict"] = _canonical_verdict(str(v_raw))
                 ents = obj.get("entities") or obj.get("brands") or obj.get("ips") or []
                 if isinstance(ents, list):
@@ -441,10 +472,29 @@ def score_commodity_audit_detail(
         + 0.08 * (1.0 if verdict_gate == 1.0 else 0.0)
         + total_penalties
     )
-    final_score = max(-1.0, min(1.0, round(raw_score, 4)))
+
+    format_fail = (pv == "unknown") or (require_json and not pred["is_json"])
+    if format_fail:
+        tier = 0
+        verdict_score = -1.0
+        verdict_gate = 0.0
+        final_score = round(
+            -1.0
+            + 0.04 * float(pred["is_json"])
+            + 0.03 * float(pred["has_verdict_key"])
+            + 0.02 * float(_estimate_tokens(pred["reason"]) >= 5)
+            + 0.01 * float(think_balanced and t_mode_score == 1.0),
+            4,
+        )
+    else:
+        tier = 1
+        final_score = max(-0.85, min(1.0, round(raw_score, 4)))
 
     return {
         "score": final_score,
+        "tier": tier,
+        "format_fail": format_fail,
+        "reward_version": REWARD_VERSION,
         "pred_verdict": pv,
         "gold_verdict": gv,
         "verdict_score": round(verdict_score, 4),
@@ -480,11 +530,14 @@ def analyze_rollout_group(details: list[dict[str, Any]]) -> dict[str, Any]:
     pred_pos_rate = sum(1 for d in details if d["pred_verdict"] == "positive_risk") / n
     gold_pos_rate = sum(1 for d in details if d["gold_verdict"] == "positive_risk") / n
     flip_rate = sum(1 for d in details if d["penalties"]["contradiction"] < 0) / n
+    format_fail_rate = sum(1 for d in details if d.get("format_fail")) / n
     mean_think_tok = sum(d["think_tokens"] for d in details) / n
 
     alerts: list[str] = []
     if std_s < 1e-6:
         alerts.append("zero_advantage_group")
+    if format_fail_rate > 0.50:
+        alerts.append("format_collapse")
     if abstain_rate > 0.45:
         alerts.append("always_abstain_collapse")
     if abs(pred_pos_rate - gold_pos_rate) > 0.30:
@@ -500,6 +553,7 @@ def analyze_rollout_group(details: list[dict[str, Any]]) -> dict[str, Any]:
         "pred_pos_rate": round(pred_pos_rate, 4),
         "gold_pos_rate": round(gold_pos_rate, 4),
         "flip_rate": round(flip_rate, 4),
+        "format_fail_rate": round(format_fail_rate, 4),
         "mean_think_tokens": round(mean_think_tok, 1),
         "alerts": alerts,
     }
@@ -509,10 +563,25 @@ class CommodityAuditORM(ORM):
     def __call__(self, completions: list[str], solution: list[str], **kwargs: Any) -> list[float]:
         metas = kwargs.get("meta") or [{} for _ in completions]
         prompts = kwargs.get("prompts") or [None for _ in completions]
-        return [
-            score_commodity_audit_detail(c, s, meta=m if isinstance(m, dict) else {}, prompt=p)["score"]
+        details = [
+            score_commodity_audit_detail(c, s, meta=m if isinstance(m, dict) else {}, prompt=p)
             for c, s, m, p in zip(completions, solution, metas, prompts)
         ]
+        scores = [d["score"] for d in details]
+        rg = _load_reward_guard()
+        if rg is not None:
+            g_keys = list(solution)
+            v_scores = [d["verdict_score"] for d in details]
+            rg.get_reward_guard().observe(
+                "commodity_audit",
+                scores,
+                [_estimate_tokens(c) for c in completions],
+                [d["format_fail"] for d in details],
+                group_keys=g_keys,
+                verdict_scores=v_scores,
+            )
+            return rg.apply_deadband(scores, group_keys=g_keys, verdict_scores=v_scores)
+        return scores
 
 
 class InstructionFollowingORM(ORM):
@@ -641,6 +710,7 @@ except ImportError:
 
 if _cap_mod is not None:
     orms["ip_caption_rl"] = _cap_mod.IPCaptionRLORM
+    orms["ip_fp_suppress"] = _cap_mod.IPFPSuppressORM
     orms["ip_caption_verdict"] = _cap_mod.IPCaptionVerdictORM
     orms["ip_caption_faithfulness"] = _cap_mod.IPCaptionFaithfulnessORM
     orms["ip_caption_reasoning_think"] = _cap_mod.IPCaptionReasoningThinkORM

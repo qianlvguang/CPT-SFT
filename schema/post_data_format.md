@@ -70,7 +70,7 @@
 {"has_ip": true, "entities": ["艾米莉亚", "Re:Zero"], "caption": "二次元插画风格的银白长发精灵耳少女，左鬓角佩戴绿色花朵与白色发饰，紫眸，身着紫白配色蕾丝礼服与紫色菱形胸针。"}
 ```
 
-标签化纯文本同样支持（例如 `有无IP: 无明显IP\nIP实体: 无\n细粒度描述: ...`），解析器会先剥离否定短语再判别极性，避免 `"不包含已知IP"` 被误判为正例。
+标签化纯文本同样支持（例如 `有无IP: 无明显IP\nIP实体: 无\n细粒度描述: ...`），解析器会先剥离否定短语再判别极性，避免 `"不包含已知IP"` 被误判为正例。**注意**：当 `meta.require_json=true` 时，末轮 `assistant` / `solution` 在 `</think>` 之后必须包含合法 JSON 对象；纯文本 caption 金标无法通过 `ip_caption_rl` 契约校验，会被 `validate_post_dataset.py` 与 `reward_preflight.py` 拒绝。
 
 ### `meta` 可选增强字段（用于防二创误召回与防 Caption 编造）
 - `has_ip` / `verdict`：`bool` 或 `"has_ip"` / `"no_ip"` / `"uncertain"`
