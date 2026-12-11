@@ -223,6 +223,19 @@ _CAPTION_BLOCK_RE = re.compile(
     re.I,
 )
 
+_CARRIER_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "phone_case": ("手机壳", "保护壳", "壳"),
+    "hoodie": ("卫衣", "连帽衫", "外套"),
+    "tshirt": ("t恤", "短袖", "上衣"),
+    "bag": ("帆布包", "手提包", "托特包", "包"),
+    "standee": ("立牌", "亚克力"),
+    "figure": ("手办", "景品", "模型"),
+    "pillow": ("抱枕", "靠枕"),
+    "keychain": ("挂件", "钥匙扣"),
+    "merch": ("商品", "周边", "实物"),
+}
+_DRIFTED_FANART_BUCKETS = {"bucket_c2", "4b_drifted_fanart", "drifted_fanart"}
+
 _JSON_FILE_CACHE: dict[str, tuple[float, Any]] = {}
 
 
@@ -729,9 +742,18 @@ def score_ip_caption_detail(
         len_cov = min(1.0, p_cnt / max(1.0, 0.35 * g_cnt)) if g_cnt >= 20 else 1.0
         caption_precision_f1 = min(1.0, (0.30 * prec + 0.70 * f1) / 0.95) * len_cov
 
-    raw_cues = meta.get("key_visual_cues") or meta.get("required_details") or []
+    raw_cues = meta.get("key_visual_cues") or meta.get("visible_cues") or meta.get("required_details") or []
     key_cues = [str(c) for c in raw_cues if str(c).strip()] if isinstance(raw_cues, list) else []
     discriminative_cue_score = _concrete_visual_evidence_score(pred_cap, key_cues=key_cues or None)
+
+    bucket = str(meta.get("bucket") or meta.get("rl_bucket") or "").strip().lower()
+    carrier_raw = str(meta.get("carrier") or "").strip().lower()
+    carrier_grounded = True
+    if (carrier_raw and carrier_raw not in ("illustration", "official", "anime", "none")) or bucket == "bucket_b":
+        kws = _CARRIER_KEYWORDS.get(carrier_raw, _CARRIER_KEYWORDS["merch"])
+        carrier_grounded = any(k in pred_cap.lower() for k in kws)
+        if not carrier_grounded:
+            discriminative_cue_score *= 0.80
 
     caption_faithfulness = 1.0
     caption_hallucination_penalty = 0.0
@@ -746,6 +768,8 @@ def score_ip_caption_detail(
 
     confusable_expanded: set[str] = set()
     confusable = list(meta.get("confusable_entities") or [])
+    if gv == "no_ip" and meta.get("source_entity"):
+        confusable.append(str(meta["source_entity"]))
     global_groups = _load_json_env("CONFUSABLE_GROUPS_PATH")
     if isinstance(global_groups, list):
         gold_pred_canon = {alias_map.get(x.lower(), x.lower()) for x in (gold["entities"] + pred["entities"])}
@@ -835,7 +859,12 @@ def score_ip_caption_detail(
     pred_ent_canon = {alias_map.get(p.lower(), p.lower()) for p in pred["entities"]}
     confusable_canon = {alias_map.get(c.lower(), c.lower()) for c in confusable_expanded}
     hit_confusable_wrong = bool(pred_ent_canon & (confusable_canon - gold_ent_canon))
-    is_trap = bool(meta.get("hard_negative") or meta.get("fanart_trap") or meta.get("lookalike_trap"))
+    is_trap = bool(
+        meta.get("hard_negative")
+        or meta.get("fanart_trap")
+        or meta.get("lookalike_trap")
+        or (bucket in _DRIFTED_FANART_BUCKETS)
+    )
     shortcut_fp_trap_penalty = -0.25 if ((is_trap and verdict_gate < 0.999) or hit_confusable_wrong) else 0.0
 
     total_penalties = (
@@ -888,6 +917,8 @@ def score_ip_caption_detail(
         "is_fn": gv == "has_ip" and pv in ("no_ip", "uncertain"),
         "is_entity_confusion": gv == "has_ip" and pv == "has_ip" and bool(gold["entities"]) and entity_f1 == 0.0,
         "is_exact_match": tier == 1 and verdict_gate >= 0.999,
+        "bucket": bucket,
+        "carrier_grounded": carrier_grounded,
         "pred_verdict": pv,
         "gold_verdict": gv,
         "pred_entities": pred["entities"],

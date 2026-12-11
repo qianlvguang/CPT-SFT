@@ -44,6 +44,7 @@ def evaluate_caption_predictions(
     baseline_path: Path | None = None,
     max_recall_drop: float = 0.015,
     max_format_fail: float = 0.02,
+    max_tone_leak: float = 0.01,
 ) -> dict[str, Any]:
     preds: dict[str, str] = {}
     with pred_path.open("r", encoding="utf-8") as pf:
@@ -59,6 +60,7 @@ def evaluate_caption_predictions(
 
     all_details: list[dict[str, Any]] = []
     by_channel: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_bucket: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
     for gp in gold_paths:
         with gp.open("r", encoding="utf-8") as gf:
@@ -76,12 +78,19 @@ def evaluate_caption_predictions(
                 d = score_ip_caption_detail(preds[sid], sol, meta=meta)
                 all_details.append(d)
                 by_channel[str(row.get("channel") or "default")].append(d)
+                b_key = str(meta.get("bucket") or meta.get("rl_bucket") or "").strip()
+                if b_key:
+                    by_bucket[b_key].append(d)
 
     overall = _summarize_items(all_details)
     channels = {ch: _summarize_items(items) for ch, items in sorted(by_channel.items())}
+    buckets = {bk: _summarize_items(items) for bk, items in sorted(by_bucket.items())}
 
     delta: dict[str, float] | None = None
-    gate_pass = overall.get("format_fail_rate", 1.0) <= max_format_fail if all_details else False
+    gate_pass = (
+        overall.get("format_fail_rate", 1.0) <= max_format_fail
+        and overall.get("tone_leak_rate", 1.0) <= max_tone_leak
+    ) if all_details else False
     if baseline_path is not None and all_details:
         base_rep = json.loads(baseline_path.read_text(encoding="utf-8"))
         base_ov = base_rep.get("overall", base_rep)
@@ -93,16 +102,25 @@ def evaluate_caption_predictions(
             "std_ip_recall_delta": rec_delta,
             "overall_acc_delta": acc_delta,
         }
+        merch_ok = True
+        base_buckets = base_rep.get("buckets") or {}
+        if "bucket_B" in buckets and "bucket_B" in base_buckets:
+            merch_delta = round(buckets["bucket_B"]["std_ip_recall"] - float(base_buckets["bucket_B"].get("std_ip_recall", 0.0)), 4)
+            delta["merch_recall_delta"] = merch_delta
+            merch_ok = merch_delta >= -max_recall_drop
         gate_pass = (
             fp_delta < 0.0
             and rec_delta >= -max_recall_drop
+            and merch_ok
             and overall["format_fail_rate"] <= max_format_fail
+            and overall["tone_leak_rate"] <= max_tone_leak
         )
 
     return {
         "gate_pass": gate_pass,
         "overall": overall,
         "channels": channels,
+        "buckets": buckets,
         "delta": delta,
     }
 
@@ -114,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--baseline", type=Path, default=None)
     parser.add_argument("--max-recall-drop", type=float, default=0.015)
     parser.add_argument("--max-format-fail", type=float, default=0.02)
+    parser.add_argument("--max-tone-leak", type=float, default=0.01)
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args(argv)
     report = evaluate_caption_predictions(
@@ -122,6 +141,7 @@ def main(argv: list[str] | None = None) -> int:
         baseline_path=args.baseline,
         max_recall_drop=args.max_recall_drop,
         max_format_fail=args.max_format_fail,
+        max_tone_leak=args.max_tone_leak,
     )
     out_txt = json.dumps(report, ensure_ascii=False, indent=2)
     if args.output is not None:

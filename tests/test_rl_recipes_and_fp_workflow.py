@@ -15,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from training.post.caption_reward_plugins import IPFPSuppressORM, orms as cap_orms
+from training.post.caption_reward_plugins import IPFPSuppressORM, orms as cap_orms, score_ip_caption_detail
 from training.post.eval_caption_rl import evaluate_caption_predictions
 from training.post.filter_rl_boundary import filter_fp_rl_dataset
 from training.post.launcher import build_post_plan, parse_args
@@ -53,6 +53,7 @@ class TestRLRecipesAndFPWorkflow(unittest.TestCase):
         self.assertEqual(plan["env"]["REWARD_VERDICT_FLAT_DEADBAND"], "1")
         self.assertEqual(plan["env"]["REWARD_GUARD_ABORT"], "1")
         self.assertEqual(plan["env"]["REWARD_TELEMETRY_PATH"], "/tmp/out_fp/reward_telemetry.jsonl")
+        self.assertEqual(plan["env"]["IMAGE_MAX_TOKEN_NUM"], "2048")
         self.assertIn("ip_fp_suppress", plan["cmd"])
         self.assertIn("--chord_sft_dataset", plan["cmd"])
 
@@ -193,6 +194,85 @@ class TestRLRecipesAndFPWorkflow(unittest.TestCase):
         self.assertIn("THINKING_STYLE=sharp_critical", proc.stdout)
         self.assertIn("REWARD_GUARD_ABORT=1", proc.stdout)
         self.assertIn("--chord_sft_dataset", proc.stdout)
+
+    def test_39k_playbook_native_metadata_and_bucket_eval(self) -> None:
+        # 1. bucket_C2 + source_entity + absent_cues auto-triggers trap & hallucination
+        c2_gold = '{"has_ip": false, "entities": [], "caption": "原创银白长发精灵耳少女，金色月牙发冠。"}'
+        c2_meta = {
+            "has_ip": False,
+            "entities": [],
+            "bucket": "bucket_C2",
+            "source_entity": "艾米莉亚",
+            "absent_cues": ["绿色花朵发饰"],
+            "visible_cues": ["银白长发", "精灵耳"],
+        }
+        c2_fp = score_ip_caption_detail(
+            '{"has_ip": true, "entities": ["艾米莉亚"], "caption": "银白长发精灵耳少女，佩戴绿色花朵发饰。"}',
+            c2_gold,
+            meta=c2_meta,
+        )
+        self.assertEqual(c2_fp["penalties"]["shortcut_fp_trap"], -0.25)
+        self.assertEqual(c2_fp["penalties"]["caption_hallucination"], -0.25)
+
+        # 2. bucket_B + carrier grounding
+        b_gold = '{"has_ip": true, "entities": ["艾米莉亚"], "caption": "白色手机壳背面印有银白长发精灵耳少女。"}'
+        b_meta = {
+            "has_ip": True,
+            "entities": ["艾米莉亚"],
+            "bucket": "bucket_B",
+            "carrier": "phone_case",
+            "visible_cues": ["银白长发", "精灵耳"],
+        }
+        with_carrier = score_ip_caption_detail(
+            '{"has_ip": true, "entities": ["艾米莉亚"], "caption": "白色手机壳背面印有银白长发精灵耳少女。"}',
+            b_gold,
+            meta=b_meta,
+        )
+        no_carrier = score_ip_caption_detail(
+            '{"has_ip": true, "entities": ["艾米莉亚"], "caption": "画面中为银白长发精灵耳少女。"}',
+            b_gold,
+            meta=b_meta,
+        )
+        self.assertTrue(with_carrier["carrier_grounded"])
+        self.assertFalse(no_carrier["carrier_grounded"])
+        self.assertGreater(with_carrier["score"], no_carrier["score"])
+
+        # 3. eval_caption_rl per-bucket slicing & merch_recall_delta gate
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            gold_p = td_p / "gold.jsonl"
+            base_p = td_p / "base.json"
+            preds_p = td_p / "preds.jsonl"
+            gold_rows = [
+                {
+                    "sample_id": "g_b",
+                    "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": b_gold}],
+                    "meta": b_meta,
+                },
+                {
+                    "sample_id": "g_c2",
+                    "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": c2_gold}],
+                    "meta": c2_meta,
+                },
+            ]
+            gold_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in gold_rows) + "\n", encoding="utf-8")
+            base_p.write_text(
+                json.dumps({
+                    "overall": {"fanart_fp_rate": 0.5, "std_ip_recall": 1.0, "overall_exact_acc": 0.5},
+                    "buckets": {"bucket_B": {"std_ip_recall": 1.0}},
+                }),
+                encoding="utf-8",
+            )
+            preds_rows = [
+                {"sample_id": "g_b", "completion": '{"has_ip": false, "entities": [], "caption": "白色手机壳。"}'},
+                {"sample_id": "g_c2", "completion": c2_gold},
+            ]
+            preds_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in preds_rows) + "\n", encoding="utf-8")
+            rep = evaluate_caption_predictions([gold_p], preds_p, baseline_path=base_p, max_recall_drop=0.015)
+            self.assertIn("bucket_B", rep["buckets"])
+            self.assertIn("bucket_C2", rep["buckets"])
+            self.assertEqual(rep["delta"]["merch_recall_delta"], -1.0)
+            self.assertFalse(rep["gate_pass"])
 
 
 if __name__ == "__main__":
