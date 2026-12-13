@@ -1,5 +1,7 @@
 # CPT-SFT：纯 `ms-swift + Megatron` 知识注入 CPT 与 SFT/RL 训练框架
 
+[CPT 启动器](training/cpt/launcher.py)的图像 token 上限按 `--image-max-token-num`、`IMAGE_MAX_TOKEN_NUM`、默认值 16384 的顺序解析，必须为正整数。[Caption 评估](training/post/eval_caption_rl.py)要求预测和标注的样本 ID 一一对应。训练器不依赖相邻的 IP 数据仓。
+
 本仓库为面向 **4×B300 / 8×B300（`sm_103`）** 的纯训练框架与目标数据格式契约，**不绑定任何上游数据来源或构建流水线**。
 
 ## 支持模型

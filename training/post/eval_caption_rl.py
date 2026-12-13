@@ -55,9 +55,11 @@ def evaluate_caption_predictions(
             obj = json.loads(s)
             sid = str(obj.get("sample_id") or obj.get("id") or "")
             txt = obj.get("completion") or obj.get("prediction") or obj.get("response") or ""
-            if sid:
-                preds[sid] = str(txt)
+            if not sid or sid in preds or not str(txt).strip():
+                raise ValueError(f"Missing or duplicate prediction: {sid!r}")
+            preds[sid] = str(txt)
 
+    expected_ids: set[str] = set()
     all_details: list[dict[str, Any]] = []
     by_channel: dict[str, list[dict[str, Any]]] = defaultdict(list)
     by_bucket: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -70,8 +72,9 @@ def evaluate_caption_predictions(
                     continue
                 row = json.loads(s)
                 sid = str(row.get("sample_id") or row.get("id") or "")
-                if sid not in preds:
-                    continue
+                if sid in expected_ids or sid not in preds:
+                    raise ValueError(f"Duplicate gold or missing prediction: {sid}")
+                expected_ids.add(sid)
                 rl_row = convert_sft_record_to_rl(row) if "solution" not in row else row
                 sol = str(rl_row["solution"])
                 meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
@@ -82,6 +85,8 @@ def evaluate_caption_predictions(
                 if b_key:
                     by_bucket[b_key].append(d)
 
+    if set(preds) != expected_ids:
+        raise ValueError("Predictions contain unknown sample IDs")
     overall = _summarize_items(all_details)
     channels = {ch: _summarize_items(items) for ch, items in sorted(by_channel.items())}
     buckets = {bk: _summarize_items(items) for bk, items in sorted(by_bucket.items())}

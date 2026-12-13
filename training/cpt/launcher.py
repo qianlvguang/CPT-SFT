@@ -111,12 +111,17 @@ def build_cpt_plan(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError("lr_decay_style=WSD requires --train-iters or --wsd-decay-iters for deterministic cooldown.")
 
     cuda_devs = args.cuda_visible_devices or ("0,1,2,3" if gpus == 4 else "0,1,2,3,4,5,6,7")
+    image_tokens = getattr(args, "image_max_token_num", None)
+    if image_tokens is None:
+        image_tokens = int(os.environ.get("IMAGE_MAX_TOKEN_NUM", "16384"))
+    if image_tokens <= 0:
+        raise ValueError("image-max-token-num must be positive")
     env: dict[str, str] = {
         "CUDA_VISIBLE_DEVICES": cuda_devs,
         "NPROC_PER_NODE": str(gpus),
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "CUDA_DEVICE_MAX_CONNECTIONS": "1",
-        "IMAGE_MAX_TOKEN_NUM": "16384",
+        "IMAGE_MAX_TOKEN_NUM": str(image_tokens),
         "VIDEO_MAX_TOKEN_NUM": "128",
         "FPS_MAX_FRAMES": "16",
     }
@@ -288,6 +293,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--optimizer", default="adam", choices=("adam", "dist_muon"))
     parser.add_argument("--mbs", type=int, default=None)
     parser.add_argument("--gbs", type=int, default=None)
+    parser.add_argument("--image-max-token-num", type=int, default=None)
     parser.add_argument("--max-length", type=int, default=8192)
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--min-lr", type=float, default=None)
