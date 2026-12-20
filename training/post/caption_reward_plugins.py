@@ -831,7 +831,31 @@ def score_ip_caption_detail(
     profanity_in_think = any(m in pred_think for m in _PROFANITY_MARKERS)
 
     style_score = 0.0
-    if thinking_style == "sharp_critical" and has_think and pred_think:
+    oar = sys.modules.get("training.post.online_audit_reward") or sys.modules.get("_cpt_sft_online_audit_reward")
+    if oar is None:
+        try:
+            from training.post import online_audit_reward as oar  # type: ignore
+        except ImportError:
+            oar_path = Path(__file__).resolve().with_name("online_audit_reward.py")
+            if oar_path.is_file():
+                spec = importlib.util.spec_from_file_location("_cpt_sft_online_audit_reward", oar_path)
+                if spec is not None and spec.loader is not None:
+                    oar = importlib.util.module_from_spec(spec)
+                    sys.modules[spec.name] = oar
+                    spec.loader.exec_module(oar)
+    if oar is not None:
+        thinking_style = oar.normalize_thinking_style(thinking_style)
+
+    if thinking_style == "gentle_lady" and oar is not None and (pred_think or pred_cap):
+        target_txt = pred_think if (has_think and pred_think) else pred_cap
+        ev_hints = list(gold.get("entities") or []) + list(key_cues or [])
+        st_eval = oar.evaluate_gentle_lady_style(target_txt, prompt=meta.get("prompt"), evidence_hint_tokens=ev_hints)
+        ev_for_style = think_evidence_score if (has_think and pred_think) else max(think_evidence_score, float(st_eval["evidence_ok"]))
+        style_score = 0.0 if (answer_tone_leak or st_eval["ooc_hits"]) else (st_eval["style_score"] * ev_for_style)
+        if st_eval["ooc_penalty"] > 0.0:
+            answer_tone_leak = True
+        reasoning_score = 0.40 * consistency_score + 0.30 * think_evidence_score + 0.30 * style_score
+    elif thinking_style == "sharp_critical" and has_think and pred_think:
         sharp_hits = sum(1 for m in _SHARP_CRITICAL_MARKERS if m in pred_think)
         raw_sharp = min(1.0, sharp_hits / 2.0)
         if any(m in pred_think for m in _TIMID_HEDGE_MARKERS):

@@ -10,7 +10,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import random
 import sys
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,7 @@ from training.post.caption_reward_plugins import (
     _split_think_and_answer,
     score_ip_caption_detail,
 )
+from training.post.online_audit_reward import canonical_verdict, score_online_audit_v2_detail
 from training.post.reward_plugins import _parse_audit_payload, score_commodity_audit_detail
 from training.post.sft_to_rl import convert_sft_record_to_rl
 
@@ -35,8 +38,42 @@ def _pop_std(vals: list[float]) -> float:
     return math.sqrt(sum((x - m) ** 2 for x in vals) / n)
 
 
-def _load_rl_rows(paths: list[Path], max_samples: int) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
+def _row_stratum(row: dict[str, Any]) -> str:
+    meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+    return str(
+        meta.get("template_id")
+        or meta.get("reward_route")
+        or row.get("channel")
+        or "default"
+    )
+
+
+def _load_rl_rows(paths: list[Path], max_samples: int, seed: int = 42) -> list[dict[str, Any]]:
+    """Streaming stratified reservoir sampling (O(max_samples) memory)."""
+    rng = random.Random(seed)
+    if max_samples <= 0:
+        all_rows: list[dict[str, Any]] = []
+        for p in paths:
+            if not p.is_file():
+                raise FileNotFoundError(f"Dataset not found: {p}")
+            with p.open("r", encoding="utf-8") as f:
+                for raw in f:
+                    s = raw.strip()
+                    if not s:
+                        continue
+                    row = json.loads(s)
+                    if "solution" not in row:
+                        row = convert_sft_record_to_rl(row)
+                    all_rows.append(row)
+        return all_rows
+
+    # Bounded total reservoir buffer across all strata (prevents S * max_samples RAM blowup at 352+ templates)
+    per_stratum: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    seen_stratum: dict[str, int] = defaultdict(int)
+    max_total_buffer = max(4 * max_samples, 512)
+    cap_per_stratum = max(1, max_samples)
+    total_seen = 0
+
     for p in paths:
         if not p.is_file():
             raise FileNotFoundError(f"Dataset not found: {p}")
@@ -48,18 +85,54 @@ def _load_rl_rows(paths: list[Path], max_samples: int) -> list[dict[str, Any]]:
                 row = json.loads(s)
                 if "solution" not in row:
                     row = convert_sft_record_to_rl(row)
-                rows.append(row)
-    if max_samples > 0 and len(rows) > max_samples:
-        step = len(rows) / max_samples
-        rows = [rows[int(i * step)] for i in range(max_samples)]
-    return rows
+                total_seen += 1
+                st = _row_stratum(row)
+                seen_stratum[st] += 1
+                bucket = per_stratum[st]
+                # Dynamically tighten per-stratum cap when many strata appear
+                if len(per_stratum) * cap_per_stratum > max_total_buffer:
+                    cap_per_stratum = max(1, max_total_buffer // len(per_stratum))
+                    for b_key, b_vals in per_stratum.items():
+                        if len(b_vals) > cap_per_stratum:
+                            del b_vals[cap_per_stratum:]
+                if len(bucket) < cap_per_stratum:
+                    bucket.append(row)
+                else:
+                    j = rng.randrange(seen_stratum[st])
+                    if j < cap_per_stratum:
+                        bucket[j] = row
+
+    if total_seen <= max_samples:
+        out: list[dict[str, Any]] = []
+        for st in sorted(per_stratum):
+            out.extend(per_stratum[st])
+        return out
+
+    # Balanced round-robin draw across strata so rare strata are preserved
+    selected: list[dict[str, Any]] = []
+    strata = sorted(per_stratum)
+    ptrs = {st: 0 for st in strata}
+    while len(selected) < max_samples:
+        progressed = False
+        for st in strata:
+            if len(selected) >= max_samples:
+                break
+            idx = ptrs[st]
+            if idx < len(per_stratum[st]):
+                selected.append(per_stratum[st][idx])
+                ptrs[st] = idx + 1
+                progressed = True
+        if not progressed:
+            break
+    return selected
 
 
-def _eval_family(rows: list[dict[str, Any]], reward_func: str, min_gold_echo: float) -> dict[str, Any]:
+def _eval_family(rows: list[dict[str, Any]], reward_func: str, min_gold_echo: float, strict: bool = False) -> dict[str, Any]:
     is_caption = reward_func in ("ip_caption_rl", "ip_fp_suppress", "ip_caption_judge_openai")
     is_audit = reward_func == "commodity_audit"
-    if not (is_caption or is_audit):
-        return {"reward_func": reward_func, "skipped": True, "ok": True}
+    is_v2 = reward_func in ("online_audit_v2", "ood_route_mixed")
+    if not (is_caption or is_audit or is_v2):
+        return {"reward_func": reward_func, "skipped": True, "ok": (not strict)}
 
     variant_scores: dict[str, list[float]] = {
         "junk": [],
@@ -71,6 +144,7 @@ def _eval_family(rows: list[dict[str, Any]], reward_func: str, min_gold_echo: fl
     known_cnt = 0
     committed_cnt = 0
     gold_gt_wrong_cnt = 0
+    inversion_cnt = 0
     compared_cnt = 0
 
     for row in rows:
@@ -78,6 +152,76 @@ def _eval_family(rows: list[dict[str, Any]], reward_func: str, min_gold_echo: fl
         meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
         gold_think, gold_ans, _, _ = _split_think_and_answer(sol)
         think_prefix = f"<think>\n{gold_think}\n</think>\n" if gold_think else ""
+
+        if is_v2:
+            raw_msgs = row.get("messages")
+            prompt_txt = (
+                "\n".join(
+                    str(m.get("content") or "")
+                    for m in raw_msgs
+                    if isinstance(m, dict) and m.get("role") != "assistant"
+                )
+                if isinstance(raw_msgs, list)
+                else None
+            )
+            echo_d = score_online_audit_v2_detail(sol, sol, meta=meta, prompt=prompt_txt)
+            junk_c = "好的，我看一下这张图。"
+            fmt_break_c = "画面描述正常。" if not gold_ans.strip().startswith("{") else "无格式纯文本结论。"
+            junk_d = score_online_audit_v2_detail(junk_c, sol, meta=meta, prompt=prompt_txt)
+            fmt_d = score_online_audit_v2_detail(fmt_break_c, sol, meta=meta, prompt=prompt_txt)
+            variant_scores["junk"].append(junk_d["score"])
+            variant_scores["format_break"].append(fmt_d["score"])
+            variant_scores["gold_echo"].append(echo_d["score"])
+            if echo_d.get("tier") in (1, 2, 3):
+                committed_cnt += 1
+            if echo_d.get("status") != "ok":
+                continue
+            try:
+                gobj = json.loads(gold_ans)
+            except Exception:
+                gobj = None
+            if not isinstance(gobj, dict):
+                continue
+            # Build wrong and minimal_right variants honoring the row's exact schema
+            wrong_obj = dict(gobj)
+            min_obj = dict(gobj)
+            if "res" in gobj and type(gobj["res"]) is bool:
+                wrong_obj["res"] = not gobj["res"]
+                min_obj = {"res": gobj["res"], "reason": "判定合规。" if not gobj["res"] else "判定违规。"}
+                known_cnt += 1
+            elif any(k in gobj for k in ("verdict", "decision", "label", "结论", "判定")):
+                vk = next(k for k in ("verdict", "decision", "label", "结论", "判定") if k in gobj)
+                gv_canon = canonical_verdict(meta.get("verdict") or gobj[vk])
+                if gv_canon == "positive_risk":
+                    wrong_obj[vk], min_v = "safe", gobj[vk]
+                elif gv_canon == "negative_safe":
+                    wrong_obj[vk], min_v = "risk", gobj[vk]
+                elif gv_canon == "abstain_review":
+                    wrong_obj[vk], min_v = "risk", gobj[vk]
+                else:
+                    continue
+                min_obj[vk] = min_v
+                known_cnt += 1
+            elif echo_d.get("tier") == 3 and gobj:
+                # Pure attribute / object-list schema (no critical verdict): mutate by dropping first key
+                first_k = next(iter(gobj))
+                wrong_obj = {k: v for k, v in gobj.items() if k != first_k}
+                min_obj = dict(gobj)
+                known_cnt += 1
+            else:
+                continue
+            wrong_c = think_prefix + json.dumps(wrong_obj, ensure_ascii=False)
+            min_c = think_prefix + json.dumps(min_obj, ensure_ascii=False)
+            wrong_d = score_online_audit_v2_detail(wrong_c, sol, meta=meta, prompt=prompt_txt)
+            min_d = score_online_audit_v2_detail(min_c, sol, meta=meta, prompt=prompt_txt)
+            variant_scores["wrong"].append(wrong_d["score"])
+            variant_scores["minimal_right"].append(min_d["score"])
+            compared_cnt += 1
+            if echo_d["score"] > wrong_d["score"]:
+                gold_gt_wrong_cnt += 1
+            if echo_d["score"] + 1e-9 < min_d["score"]:
+                inversion_cnt += 1
+            continue
 
         if is_caption:
             gold_parsed = _parse_caption_payload(gold_ans)
@@ -159,6 +303,8 @@ def _eval_family(rows: list[dict[str, Any]], reward_func: str, min_gold_echo: fl
         compared_cnt += 1
         if echo_d["score"] > wrong_d["score"]:
             gold_gt_wrong_cnt += 1
+        if echo_d["score"] + 1e-9 < min_d["score"]:
+            inversion_cnt += 1
 
     n = len(rows)
     means = {k: round(sum(v) / len(v), 4) if v else 0.0 for k, v in variant_scores.items()}
@@ -175,20 +321,25 @@ def _eval_family(rows: list[dict[str, Any]], reward_func: str, min_gold_echo: fl
         "gold_echo_committed_rate": committed_rate >= 0.98,
         "monotonic_landscape": (
             max(means["junk"], means["format_break"]) < means["wrong"] < means["minimal_right"] <= means["gold_echo"] + 1e-9
+            if not is_v2
+            else max(means["junk"], means["format_break"]) < means["wrong"] < means["gold_echo"] and means["minimal_right"] <= means["gold_echo"] + 1e-9
         ) if compared_cnt > 0 else False,
         "gold_gt_wrong_rate": gold_gt_wrong_rate >= 0.95,
+        "no_sample_inversion": inversion_cnt == 0,
         "score_std": score_std > 1e-3,
     }
     hints: list[str] = []
     if not checks["gold_echo_committed_rate"] or not checks["gold_verdict_known_rate"]:
         hints.append("solution lacks verdict/JSON payload: data contract mismatch (Caption-RL postmortem)")
-    if compared_cnt > 0 and means["minimal_right"] > means["gold_echo"] + 1e-9:
-        hints.append("shortcut: minimal answer outscores full gold")
+    if inversion_cnt > 0:
+        hints.append(f"shortcut: {inversion_cnt} sample(s) had minimal_right > gold_echo")
 
     return {
         "reward_func": reward_func,
         "skipped": False,
         "n": n,
+        "compared": compared_cnt,
+        "inversion_count": inversion_cnt,
         "means": means,
         "gold_echo_min": gold_echo_min,
         "gold_verdict_known_rate": known_rate,
@@ -206,10 +357,11 @@ def run_reward_preflight(
     reward_funcs: list[str],
     samples: int = 108,
     min_gold_echo: float = 0.5,
+    strict: bool = False,
 ) -> dict[str, Any]:
     rows = _load_rl_rows(paths, max_samples=samples)
-    results = [_eval_family(rows, rf, min_gold_echo=min_gold_echo) for rf in reward_funcs]
-    ok = all(r["ok"] for r in results if not r.get("skipped"))
+    results = [_eval_family(rows, rf, min_gold_echo=min_gold_echo, strict=strict) for rf in reward_funcs]
+    ok = all(r["ok"] for r in results) if strict else all(r["ok"] for r in results if not r.get("skipped"))
     return {"ok": ok, "results": results}
 
 
@@ -219,12 +371,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reward-funcs", nargs="+", default=["ip_caption_rl"])
     parser.add_argument("--samples", type=int, default=108)
     parser.add_argument("--min-gold-echo", type=float, default=0.5)
+    parser.add_argument("--strict", action="store_true", help="Fail if any reward function is skipped.")
     args = parser.parse_args(argv)
     report = run_reward_preflight(
         args.dataset,
         args.reward_funcs,
         samples=args.samples,
         min_gold_echo=args.min_gold_echo,
+        strict=args.strict,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["ok"] else 1

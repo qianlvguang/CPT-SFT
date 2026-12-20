@@ -44,8 +44,11 @@ def apply_deadband(
     group_keys: list[Any] | None = None,
     verdict_scores: list[float] | None = None,
     verdict_flat_deadband_override: float | None = None,
+    substantive_scores: list[float] | None = None,
+    severe_flags: list[bool] | None = None,
+    process_flat_deadband_override: float | None = None,
 ) -> list[float]:
-    """Flattens near-zero-variance (or verdict-flat when enabled) groups to their mean."""
+    """Flattens near-zero-variance (or verdict-/process-flat when enabled) groups to their mean."""
     n = len(scores)
     if n < 2:
         return list(scores)
@@ -57,6 +60,12 @@ def apply_deadband(
         verdict_flat_eps = float(verdict_flat_deadband_override)
     else:
         verdict_flat_eps = 0.0
+    if "REWARD_PROCESS_FLAT_DEADBAND" in os.environ:
+        process_flat_eps = float(os.environ["REWARD_PROCESS_FLAT_DEADBAND"])
+    elif process_flat_deadband_override is not None:
+        process_flat_eps = float(process_flat_deadband_override)
+    else:
+        process_flat_eps = 0.0
     out = list(scores)
 
     for idxs in _group_indices(n, group_keys):
@@ -69,6 +78,24 @@ def apply_deadband(
             for i in idxs:
                 out[i] = mean_val
             continue
+        if (
+            process_flat_eps > 0.0
+            and substantive_scores is not None
+            and len(substantive_scores) == n
+        ):
+            g_sub = {round(float(substantive_scores[i]), 6) for i in idxs}
+            if len(g_sub) == 1:
+                non_severe = [
+                    i for i in idxs
+                    if not (severe_flags is not None and len(severe_flags) == n and bool(severe_flags[i]))
+                ]
+                if len(non_severe) >= 2:
+                    ns_scores = [scores[i] for i in non_severe]
+                    if _pop_std(ns_scores) < process_flat_eps:
+                        ns_mean = round(sum(ns_scores) / len(ns_scores), 4)
+                        for i in non_severe:
+                            out[i] = ns_mean
+                continue
         if (
             verdict_flat_eps > 0.0
             and verdict_scores is not None
@@ -147,8 +174,25 @@ class RewardGuard:
             else 0.0
         )
 
+        # Per-group variance calculation (prevents batch_std from masking all-zero-var groups)
+        num_groups = 0
+        group_stds: list[float] = []
+        zero_var_group_rate: float | None = None
+        mean_group_std: float | None = None
+        valid_groups = [idxs for idxs in _group_indices(n, group_keys) if len(idxs) >= 2] if (group_keys is not None and len(group_keys) == n) else []
+        if valid_groups:
+            num_groups = len(valid_groups)
+            group_stds = [_pop_std([scores[i] for i in idxs]) for idxs in valid_groups]
+            zero_var_cnt = sum(1 for gs in group_stds if gs < std_eps)
+            zero_var_group_rate = round(zero_var_cnt / num_groups, 4)
+            mean_group_std = round(sum(group_stds) / num_groups, 6)
+
         # Streaks
-        if n >= 2 and std_s < std_eps:
+        if valid_groups:
+            is_zero_var = zero_var_group_rate is not None and zero_var_group_rate >= 1.0
+        else:
+            is_zero_var = n >= 2 and std_s < std_eps
+        if is_zero_var:
             st["low_std_streak"] += 1
         else:
             st["low_std_streak"] = 0
@@ -221,9 +265,13 @@ class RewardGuard:
                 "ts": round(time.time(), 3),
                 "name": name,
                 "step": step,
+                "call_index": step,
                 "rank": rank or "0",
                 "mean": round(mean_s, 4),
                 "std": round(std_s, 4),
+                "num_groups": num_groups,
+                "mean_group_std": mean_group_std,
+                "zero_var_group_rate": zero_var_group_rate,
                 "mean_len": round(mean_len, 1),
                 "format_fail_rate": round(fmt_rate, 4),
                 "verdict_flat_rate": verdict_flat_rate,

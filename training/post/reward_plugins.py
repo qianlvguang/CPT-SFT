@@ -55,6 +55,7 @@ _AUDIT_ANSWER_TONE_LEAK_MARKERS = (
     "别拿", "少拿", "压根", "毙掉", "犯懒", "别装", "少装", "洗不动", "忽悠", "屁话", "蠢", "傻",
 )
 _AUDIT_PROFANITY_MARKERS = ("卧槽", "妈的", "他妈", "操你", "傻逼", "智障", "废物", "滚蛋", "狗屎")
+_SAFE_GARBAGE_NOUNS_RE = re.compile(r"垃圾(?:桶|袋|箱|分类|场|车|站|处理器|收纳|篓|筐)|(?:厨余|干|湿|可回收|有害)垃圾")
 _AUDIT_EVIDENCE_RE = re.compile(
     r"(?:徽标|商标|字标|logo|包装|手提包|手机壳|卫衣|袖口|吊牌|授权|兼容|豁免|R\d{1,3}|[0-9]{2,4})",
     re.I,
@@ -136,11 +137,34 @@ def _split_think_and_answer(text: str) -> tuple[str, str, bool, bool]:
     return "\n".join(thinks).strip(), ans, True, balanced
 
 
+def _load_online_audit_v2() -> Any:
+    if "training.post.online_audit_reward" in sys.modules:
+        return sys.modules["training.post.online_audit_reward"]
+    if "_cpt_sft_online_audit_reward" in sys.modules:
+        return sys.modules["_cpt_sft_online_audit_reward"]
+    try:
+        from training.post import online_audit_reward as _oar
+        return _oar
+    except ImportError:
+        oar_path = Path(__file__).resolve().with_name("online_audit_reward.py")
+        if not oar_path.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location("_cpt_sft_online_audit_reward", oar_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_cpt_sft_online_audit_reward"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+
 def _canonical_verdict(raw: str) -> str:
+    oar = _load_online_audit_v2()
+    if oar is not None:
+        return oar.canonical_verdict(raw)
     s = str(raw or "").strip().lower()
     if not s:
         return "unknown"
-    # Strip negated risk phrases before polarity matching so "无侵权/不侵权" is not misread as risk
     s_clean = re.sub(r"(?:无|不|未见|非|不存在)(?:明显)?(?:侵权|违规|风险)", " ", s)
     has_risk = any(t in s_clean for t in _RISK_TERMS)
     has_safe = any(t in s_clean for t in _SAFE_TERMS)
@@ -170,34 +194,48 @@ def _parse_audit_payload(answer: str) -> dict[str, Any]:
         "reason": "",
         "raw": answer,
     }
-    m = _JSON_OBJ_RE.search(answer)
-    if m:
-        try:
-            obj = json.loads(m.group(0))
-            if isinstance(obj, dict):
-                out["is_json"] = True
-                out["json_obj"] = obj
-                v_raw = obj.get("verdict") or obj.get("decision") or obj.get("label") or obj.get("结论") or obj.get("判定") or ""
-                out["has_verdict_key"] = any(k in obj and obj[k] is not None for k in ("verdict", "decision", "label", "结论", "判定"))
-                out["verdict"] = _canonical_verdict(str(v_raw))
-                ents = obj.get("entities") or obj.get("brands") or obj.get("ips") or []
-                if isinstance(ents, list):
-                    out["entities"] = [str(e).strip() for e in ents if str(e).strip()]
-                rules = obj.get("rules") or obj.get("clauses") or []
-                if isinstance(rules, list):
-                    out["rules"] = [str(r).strip().upper() for r in rules if str(r).strip()]
-                bbs = obj.get("bboxes") or obj.get("boxes") or []
-                if isinstance(bbs, list):
-                    valid_bbs = []
-                    for b in bbs:
-                        if isinstance(b, list) and len(b) == 4 and all(isinstance(x, (int, float)) for x in b):
-                            valid_bbs.append([int(round(x)) for x in b])
-                    out["bboxes"] = valid_bbs
-                out["evidence_source"] = str(obj.get("evidence_source") or "").strip().lower()
-                out["reason"] = str(obj.get("reason") or obj.get("依据") or "").strip()
-                return out
-        except json.JSONDecodeError:
-            pass
+    oar = _load_online_audit_v2()
+    strict_obj = None
+    if oar is not None:
+        strict_obj, strict_err = oar.strict_json_loads(answer.strip(), allow_markdown_fence=False)
+        if strict_err is not None:
+            strict_obj = None
+    if isinstance(strict_obj, dict):
+        obj = strict_obj
+    else:
+        obj = None
+    if obj is not None:
+        out["is_json"] = True
+        out["json_obj"] = obj
+        v_raw = obj.get("verdict") or obj.get("decision") or obj.get("label") or obj.get("结论") or obj.get("判定") or ""
+        out["has_verdict_key"] = any(k in obj and obj[k] is not None for k in ("verdict", "decision", "label", "结论", "判定"))
+        out["verdict"] = _canonical_verdict(str(v_raw))
+        ents = obj.get("entities") or obj.get("brands") or obj.get("ips") or []
+        if isinstance(ents, list):
+            out["entities"] = [str(e).strip() for e in ents if str(e).strip()]
+        rules = obj.get("rules") or obj.get("clauses") or []
+        if isinstance(rules, list):
+            out["rules"] = [str(r).strip().upper() for r in rules if str(r).strip()]
+        bbs = obj.get("bboxes") or obj.get("boxes") or []
+        if isinstance(bbs, list):
+            valid_bbs = []
+            for b in bbs:
+                if (
+                    isinstance(b, list)
+                    and len(b) == 4
+                    and all(
+                        (not isinstance(x, bool))
+                        and isinstance(x, (int, float))
+                        and (abs(x) <= 10**6)
+                        and math.isfinite(float(x))
+                        for x in b
+                    )
+                ):
+                    valid_bbs.append([int(round(float(x))) for x in b])
+            out["bboxes"] = valid_bbs
+        out["evidence_source"] = str(obj.get("evidence_source") or "").strip().lower()
+        out["reason"] = str(obj.get("reason") or obj.get("依据") or "").strip()
+        return out
 
     # Fallback labeled-text extraction
     out["verdict"] = _canonical_verdict(answer[:180])
@@ -226,6 +264,9 @@ def _bbox_iou(a: list[int], b: list[int]) -> float:
 
 
 def _mean_greedy_iou(preds: list[list[int]], golds: list[list[int]]) -> float:
+    oar = _load_online_audit_v2()
+    if oar is not None:
+        return round(oar.mean_optimal_iou(preds, golds), 6)
     if not preds and not golds:
         return 1.0
     if not preds or not golds:
@@ -402,12 +443,27 @@ def score_commodity_audit_detail(
         consistency_score = 1.0 if t_mode != "on" else 0.0
 
     thinking_style = str(meta.get("thinking_style") or os.environ.get("THINKING_STYLE", "auto")).strip().lower()
-    answer_tone_leak = any(m in pred_ans for m in _AUDIT_ANSWER_TONE_LEAK_MARKERS) or any(
+    ans_for_tone = _SAFE_GARBAGE_NOUNS_RE.sub("", pred_ans)
+    answer_tone_leak = any(m in ans_for_tone for m in _AUDIT_ANSWER_TONE_LEAK_MARKERS) or any(
         m in pred_ans for m in _AUDIT_PROFANITY_MARKERS
     )
     profanity_in_think = any(m in pred_think for m in _AUDIT_PROFANITY_MARKERS)
 
-    if thinking_style == "sharp_critical" and has_think and pred_think:
+    oar = _load_online_audit_v2()
+    if oar is not None:
+        thinking_style = oar.normalize_thinking_style(thinking_style)
+    if thinking_style == "gentle_lady" and oar is not None:
+        target_txt = pred_think if (has_think and pred_think) else pred["reason"]
+        st_eval = oar.evaluate_gentle_lady_style(target_txt, prompt=prompt)
+        gold_reason_text = gold["reason"] or gold_ans
+        f1_ref = min(1.0, _token_f1(pred["reason"], gold_reason_text) / 0.85) if gold_reason_text else 1.0
+        ev_hits = len({m.group(0).lower() for m in _AUDIT_EVIDENCE_RE.finditer(target_txt)})
+        ev_score = min(1.0, ev_hits / 3.0)
+        style_score = 0.0 if (st_eval["ooc_hits"] or answer_tone_leak) else (st_eval["style_score"] * max(ev_score, float(st_eval["evidence_ok"])))
+        reasoning_score = 0.35 * consistency_score + 0.25 * f1_ref + 0.20 * ev_score + 0.20 * style_score
+        if st_eval["ooc_penalty"] > 0.0:
+            answer_tone_leak = True
+    elif thinking_style == "sharp_critical" and has_think and pred_think:
         gold_reason_text = gold["reason"] or gold_ans
         f1_ref = min(1.0, _token_f1(pred["reason"], gold_reason_text) / 0.85) if gold_reason_text else 1.0
         ev_hits = len({m.group(0).lower() for m in _AUDIT_EVIDENCE_RE.finditer(pred_think)})
@@ -570,7 +626,8 @@ class CommodityAuditORM(ORM):
         scores = [d["score"] for d in details]
         rg = _load_reward_guard()
         if rg is not None:
-            g_keys = list(solution)
+            oar = _load_online_audit_v2()
+            g_keys = oar._resolve_group_keys(completions, solution, kwargs) if oar is not None else list(solution)
             v_scores = [d["verdict_score"] for d in details]
             rg.get_reward_guard().observe(
                 "commodity_audit",
@@ -715,3 +772,9 @@ if _cap_mod is not None:
     orms["ip_caption_faithfulness"] = _cap_mod.IPCaptionFaithfulnessORM
     orms["ip_caption_reasoning_think"] = _cap_mod.IPCaptionReasoningThinkORM
     orms["ip_caption_judge_openai"] = _cap_mod.IPCaptionJudgeOpenAIORM
+
+# Auto-register contract-driven Online Audit v2.0 ORMs
+_oar_mod = _load_online_audit_v2()
+if _oar_mod is not None:
+    orms["online_audit_v2"] = _oar_mod.OnlineAuditV2ORM
+    orms["ood_route_mixed"] = _oar_mod.OnlineAuditV2ORM

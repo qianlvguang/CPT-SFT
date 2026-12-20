@@ -2,8 +2,9 @@
 
 本框架支持对**同一份原始 SFT 数据**一键切换三条后训练路线：
 - `--route sft`：`megatron sft`（传统监督微调）
+- `--route rl_sapo`：自动将 SFT 数据 RL 化后运行 `megatron rlhf --rlhf_type grpo --loss_type sapo --tau_pos 1 --tau_neg 1.05 --importance_sampling_level token`（Qwen 推荐的软门控 SAPO）
 - `--route rl_gspo`：自动将 SFT 数据 RL 化后运行 `megatron rlhf --rlhf_type grpo --importance_sampling_level sequence`（GSPO）
-- `--route rl_chord`：GSPO + `--chord_sft_dataset`（直接复用同一份原始 SFT 数据做动态权重融合，解决纯 CPT 后的冷启动格式问题）
+- `--route rl_chord`：叠加 `--chord_sft_dataset` 动态 SFT 锚定；主力 RL 配方（`online_audit_v2`、`online_audit_v2_gentle_lady`、`ood_rule_audit`、`ip_fp_suppress`、`ip_caption_full`）默认采用 **`CHORD + SAPO-DAPO`**（亦可通过 `--rl-algo gspo_dapo` 一键切回）
 
 ---
 
@@ -80,6 +81,8 @@
 - `key_visual_cues`：`list[str]`，必须核对到的排他性细粒度视觉线索
 - `forbidden_cues`：`list[str]`，图中不存在的禁止幻觉线索（若在 caption 中肯定出现触发 `-0.25` 惩罚）
 - `fanart_trap` / `hard_negative`：`bool`，是否为同人/二创/OC 强先验陷阱样本
-- `thinking_style`：`"auto"` | `"neutral"` | `"sharp_critical"`（启用 `sharp_critical` 时，鼓励 `<think>` 内部使用尖锐、刻薄、不留情面但有具体视觉证据支撑的批判推理，同时严惩将情绪化/口语化措辞泄漏到最终 JSON/Caption 输出中）
+- `thinking_style`：`"auto"` | `"neutral"` | `"sharp_critical"` | `"gentle_lady"`
+  - `sharp_critical`：鼓励 `<think>` 内部使用尖锐、刻薄、不留情面但有具体视觉证据支撑的批判推理，严惩情绪词泄漏到最终 JSON/Caption 输出；
+  - `gentle_lady`（温婉的大小姐，别名 `wenwan_lady` / `温婉大小姐` / `大小姐`）：通过三支柱多样性（`observation` 静心端详、`grace` 雅致有礼且果决、`cadence` 舒缓承转收束）奖励端庄从容、证据扎实的表述，同时拦截六类 OOC（粗鄙、刻薄毒舌、傲娇大小姐腔、甜腻撒娇、客服/宫斗戏腔、感叹号/全大写咆哮）与关键词堆砌/空洞客套。默认权重 `STYLE_WEIGHT=0.04`，仅在关键项全通、`H=0` 且 `L/P/V` 全对时解锁正奖励。
 - `thinking_mode` / `difficulty` / `require_json`：与第 3 节一致
 - 全局环境变量：`ENTITY_ALIASES_PATH`（全局实体别名 JSON）、`CONFUSABLE_GROUPS_PATH`（全局易混淆实体组 JSON）、`THINKING_STYLE=sharp_critical`、`JUDGE_MULTIMODAL=1`（开启多模态带图 Judge）

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified Stage 2 Post-Training Launcher: switchable SFT <-> RL (GSPO / CHORD) on raw SFT data."""
+"""Unified Stage 2 Post-Training Launcher: switchable SFT <-> RL (SAPO / GSPO / CHORD) on raw SFT data."""
 from __future__ import annotations
 
 import argparse
@@ -31,7 +31,12 @@ def _apply_recipe_and_defaults(args: argparse.Namespace) -> argparse.Namespace:
         else:
             raise ValueError("Provide --route or --recipe.")
     if getattr(args, "rl_algo", None) is None:
-        args.rl_algo = recipe.rl_algo if recipe is not None else "gspo"
+        if recipe is not None:
+            args.rl_algo = recipe.rl_algo
+        elif args.route == "rl_sapo":
+            args.rl_algo = "sapo"
+        else:
+            args.rl_algo = "gspo"
     if getattr(args, "reward_funcs", None) is None:
         args.reward_funcs = list(recipe.reward_funcs) if (recipe is not None and recipe.reward_funcs) else ["commodity_audit"]
     if getattr(args, "thinking_style", None) is None:
@@ -102,7 +107,7 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
         target_modules = preset.target_modules
         target_regex = preset.target_regex
 
-    is_rl = args.route in ("rl_gspo", "rl_chord")
+    is_rl = args.route in ("rl_sapo", "rl_gspo", "rl_chord")
     warnings = validate_topology_and_lora(
         profile,
         gpus=gpus,
@@ -242,7 +247,9 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
             if args.reward_plugin
             else str(REPO_ROOT / "training" / "post" / "reward_plugins.py")
         )
-        is_level = "token" if args.rl_algo == "grpo" else "sequence"
+        is_sapo = args.rl_algo in ("sapo", "sapo_dapo")
+        is_dapo = args.rl_algo in ("gspo_dapo", "sapo_dapo")
+        is_level = "token" if (args.rl_algo == "grpo" or is_sapo) else "sequence"
         vllm_mem = (
             args.vllm_gpu_memory_utilization
             if args.vllm_gpu_memory_utilization is not None
@@ -251,8 +258,8 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
         vllm_tp = args.vllm_tensor_parallel_size if args.vllm_tensor_parallel_size is not None else max(1, tp)
         vllm_max_len = args.vllm_max_model_len if args.vllm_max_model_len is not None else args.max_length
         async_gen = _parse_bool_override(args.async_generate, args.vllm_mode == "server")
-        dyn_sample = _parse_bool_override(args.dynamic_sample, args.rl_algo == "gspo_dapo")
-        overlong_filter = _parse_bool_override(args.overlong_filter, args.rl_algo == "gspo_dapo")
+        dyn_sample = _parse_bool_override(args.dynamic_sample, is_dapo)
+        overlong_filter = _parse_bool_override(args.overlong_filter, is_dapo)
 
         cmd.extend([
             "--rlhf_type", "grpo",
@@ -269,6 +276,19 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
             "--num_generations", str(args.num_generations),
             "--max_completion_length", str(args.max_completion_length),
         ])
+        if is_sapo:
+            tau_pos = args.tau_pos if args.tau_pos is not None else 1.0
+            tau_neg = args.tau_neg if args.tau_neg is not None else 1.05
+            cmd.extend([
+                "--loss_type", "sapo",
+                "--tau_pos", f"{tau_pos:g}",
+                "--tau_neg", f"{tau_neg:g}",
+            ])
+            if tau_neg <= tau_pos:
+                warnings.append(
+                    f"SAPO recommends tau_neg > tau_pos (e.g. 1.05 > 1.0) for faster negative-advantage decay; "
+                    f"got tau_pos={tau_pos:g}, tau_neg={tau_neg:g}."
+                )
         if args.vllm_mode == "colocate":
             sleep_lvl = args.sleep_level if args.sleep_level is not None else 1
             if sleep_lvl > 0:
@@ -296,20 +316,20 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
             )
         if profile.num_experts > 0 and args.rl_algo == "grpo":
             warnings.append(
-                "Token-level GRPO on MoE risks routing instability; prefer --rl-algo gspo or gspo_dapo."
+                "Token-level GRPO on MoE risks routing instability; prefer --rl-algo sapo_dapo, sapo, gspo, or gspo_dapo."
             )
         if image_max_tokens > 4096:
             warnings.append(
                 f"IMAGE_MAX_TOKEN_NUM={image_max_tokens} > 4096 in RL increases sequence-length variance and lowers MFU."
             )
-        if args.route == "rl_gspo" and args.beta == 0.0:
+        if args.route in ("rl_gspo", "rl_sapo") and args.beta == 0.0:
             warnings.append(
-                "Pure rl_gspo with beta=0.0 without CHORD SFT anchor risks OOD rule-matching rigidity; "
+                f"Pure {args.route} with beta=0.0 without CHORD SFT anchor risks OOD rule-matching rigidity; "
                 "consider --route rl_chord or --beta 0.01."
             )
-        if args.route == "rl_gspo":
+        if args.route in ("rl_gspo", "rl_sapo"):
             warnings.append(
-                "rl_gspo has no SFT anchor: if the policy was not SFT'd on the exact RL output contract, "
+                f"{args.route} has no SFT anchor: if the policy was not SFT'd on the exact RL output contract, "
                 "expect format collapse; prefer --route rl_chord."
             )
         if args.save_steps > 256:
@@ -366,10 +386,10 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Stage 2 Post-Training Launcher (SFT | RL-GSPO | RL-CHORD)")
+    parser = argparse.ArgumentParser(description="Stage 2 Post-Training Launcher (SFT | RL-SAPO | RL-GSPO | RL-CHORD)")
     parser.add_argument("--recipe", default=None, help="Scenario recipe preset (see --list-recipes)")
     parser.add_argument("--list-recipes", action="store_true")
-    parser.add_argument("--route", default=None, choices=("sft", "rl_gspo", "rl_chord"))
+    parser.add_argument("--route", default=None, choices=("sft", "rl_sapo", "rl_gspo", "rl_chord"))
     parser.add_argument("--model-family", default="qwen35_27b")
     parser.add_argument("--model", default=None)
     parser.add_argument("--sft-dataset", nargs="*", default=None)
@@ -402,7 +422,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--save-steps", type=int, default=None)
     parser.add_argument("--save-total-limit", type=int, default=None)
     parser.add_argument("--logging-steps", type=int, default=5)
-    parser.add_argument("--rl-algo", default=None, choices=("gspo", "gspo_dapo", "grpo"))
+    parser.add_argument("--rl-algo", default=None, choices=("sapo", "sapo_dapo", "gspo", "gspo_dapo", "grpo"))
+    parser.add_argument("--tau-pos", type=float, default=None)
+    parser.add_argument("--tau-neg", type=float, default=None)
     parser.add_argument("--reward-plugin", default=None)
     parser.add_argument("--image-max-token-num", type=int, default=None)
     parser.add_argument("--recompute-granularity", default="auto", choices=("auto", "none", "selective", "full"))
@@ -425,7 +447,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--overlong-filter", default="auto", choices=("auto", "true", "false"))
     parser.add_argument("--max-completion-length", type=int, default=1024)
     parser.add_argument("--reward-funcs", nargs="+", default=None)
-    parser.add_argument("--thinking-style", default=None, choices=("auto", "neutral", "sharp_critical"))
+    parser.add_argument("--thinking-style", default=None, choices=("auto", "neutral", "sharp_critical", "gentle_lady"))
     parser.add_argument("--entity-aliases-path", default=None)
     parser.add_argument("--judge-multimodal", default="false", choices=("true", "false"))
     parser.add_argument("--skip-reward-preflight", action="store_true")
@@ -479,21 +501,33 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
 
     plan = build_post_plan(args)
-    if args.route in ("rl_gspo", "rl_chord") and args.sft_dataset and not args.rl_dataset and (args.launch or args.validate_data):
+    if args.route in ("rl_sapo", "rl_gspo", "rl_chord") and args.sft_dataset and not args.rl_dataset and (args.launch or args.validate_data):
         convert_sft_jsonl_to_rl([Path(p) for p in args.sft_dataset], Path(args.output_dir) / "rl_converted_dataset.jsonl")
 
-    if args.route in ("rl_gspo", "rl_chord") and (args.launch or args.validate_data) and not args.skip_reward_preflight:
+    if args.route in ("rl_sapo", "rl_gspo", "rl_chord") and (args.launch or args.validate_data) and not args.skip_reward_preflight:
         rl_paths = (
             [Path(p) for p in args.rl_dataset]
             if args.rl_dataset
             else [Path(args.output_dir) / "rl_converted_dataset.jsonl"]
         )
-        pf_rep = run_reward_preflight(
-            rl_paths,
-            args.reward_funcs,
-            samples=args.preflight_samples,
-            min_gold_echo=args.preflight_min_gold_echo,
-        )
+        pf_env_keys = ("THINKING_STYLE", "STYLE_WEIGHT", "STYLE_SCOPE")
+        prev_env = {k: os.environ.get(k) for k in pf_env_keys}
+        try:
+            for k in pf_env_keys:
+                if k in plan["env"]:
+                    os.environ[k] = str(plan["env"][k])
+            pf_rep = run_reward_preflight(
+                rl_paths,
+                args.reward_funcs,
+                samples=args.preflight_samples,
+                min_gold_echo=args.preflight_min_gold_echo,
+            )
+        finally:
+            for k, old_v in prev_env.items():
+                if old_v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old_v
         if not pf_rep["ok"]:
             print(json.dumps(pf_rep, ensure_ascii=False, indent=2), file=sys.stderr)
             return 1

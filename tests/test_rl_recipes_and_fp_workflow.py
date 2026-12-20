@@ -34,7 +34,7 @@ class TestRLRecipesAndFPWorkflow(unittest.TestCase):
         recipes = list_post_recipes()
         self.assertEqual(
             {r["recipe_id"] for r in recipes},
-            {"sft_coldstart", "ip_fp_suppress", "ip_caption_full", "ood_rule_audit"},
+            {"sft_coldstart", "ip_fp_suppress", "ip_caption_full", "ood_rule_audit", "online_audit_v2", "online_audit_v2_gentle_lady"},
         )
 
         # ip_fp_suppress recipe defaults
