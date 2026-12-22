@@ -1,0 +1,102 @@
+# NeMo AutoModel recipe: 1 node x 4xB300 Frozen-Base LoRA SFT for Mistral 5 Nano
+# Covers: no_think (empty [THINK][/THINK]) + instruction following + knowledge injection.
+# Base checkpoint stays frozen in native MXFP4/MXFP8/BF16 layout; only LoRA adapters train.
+
+_target_: nemo_automodel.components.training.train_loop.TrainingLoop
+
+model:
+  _target_: nemo_automodel.components.models.nemochonk.model.NemoChonkForCausalLM.from_pretrained
+  pretrained_model_name_or_path: mistralai/NemoChonk-Nano-95B-A7B-Preview
+  torch_dtype: bfloat16
+  freeze_vision_tower: true
+  freeze_router: true
+
+backend:
+  _target_: nemo_automodel.components.backends.fsdp2.FSDP2Backend
+  attn: fa4
+  linear: torch
+  rms_norm: torch_fp32
+  gated_delta_product: cudnn
+  experts: torch_mm
+  dispatcher: hybridep
+  dispatcher_hybridep_max_tokens_per_rank: 8192
+  compile_hc: false
+  compile_norm: false
+
+distributed:
+  strategy: fsdp2
+  dp_size: none
+  tp_size: 1
+  cp_size: 1
+  pp_size: 1
+  ep_size: 4
+  sequence_parallel: false
+  activation_checkpointing: true
+  reshard_after_forward: false
+  moe:
+    reshard_after_forward: false
+    wrap_outer_model: true
+
+peft:
+  _target_: nemo_automodel.components.peft.lora.LoRAConfig
+  # Tier 1 (Recommended, 100% vLLM --enable-lora compatible out of the box):
+  #   Targets Attention + GDP linear-attention projections + Shared Expert.
+  dim: 64
+  alpha: 128
+  dropout: 0.05
+  target_modules:
+    - "*_proj"
+  exclude_modules:
+    - "*vision*"
+    - "*router*"
+    - "*gate.weight"
+  # Tier 2 (Optional heavy knowledge injection on 512 routed experts):
+  #   Use training/frozen_mxfp4_lora.py FrozenMXFP4GroupedLinear (rank 8-16),
+  #   and verify target vLLM --enable-lora supports 3D MoE expert LoRA before serving.
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.linear_ce.FusedLinearCrossEntropy
+  ignore_index: -100
+  impl: torch_compile
+
+processor:
+  _target_: nemo_automodel.components.models.nemochonk.processing.NemoChonkProcessor.from_pretrained
+  pretrained_model_name_or_path: mistralai/NemoChonk-Nano-95B-A7B-Preview
+  mode: finetuning
+  reasoning_effort: low
+  empty_thinking_block: true
+
+dataset:
+  _target_: nemo_automodel.components.datasets.vlm.datasets.make_packed_sft_dataset
+  path_or_dataset: data/mistral5_sft_nothink_80_20.jsonl
+  max_seq_len: 16384
+  packing: true
+
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 1.0e-4
+  betas: [0.9, 0.95]
+  weight_decay: 0.01
+  eps: 1.0e-8
+
+lr_scheduler:
+  type: cosine
+  warmup_ratio: 0.05
+  min_lr_ratio: 0.1
+
+training:
+  num_epochs: 2
+  micro_batch_size: 1
+  gradient_accumulation_steps: 8
+  max_grad_norm: 1.0
+  bf16: true
+  master_weights_for_lora_only: true
+  log_interval: 10
+  eval_interval: 200
+
+checkpoint:
+  enabled: true
+  checkpoint_dir: output/mistral5_lora_sft_4xb300
+  save_peft_only: true
+  save_format: safetensors
+  load_metadata_with_gloo: true

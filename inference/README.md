@@ -88,3 +88,16 @@ vLLM 主要用于推理服务，并不是完整的训练框架。B300 上使用 
 - 版本及启动参数以固定的 0.32.0 镜像为准。官方 recipe 使用 nightly 调优，不代表其全部参数已经在 0.32.0 和这里的硬件上验证。
 
 参考：[模型卡](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)、[官方 FP8 权重](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8)、[vLLM 模型 recipe](https://recipes.vllm.ai/Qwen/Qwen3.8-Flash-Next)、[vLLM 0.32.0 发布说明](https://github.com/vllm-project/vllm/releases/tag/v0.32.0)。
+
+## Mistral 5 Nano（NemoChonk-Nano-95B-A7B）
+
+提供独立启动入口 [serve_mistral5_nano.sh](serve_mistral5_nano.sh)（默认端口 `8001`，避免与 Qwen `8000` 冲突），内置 `--tokenizer-mode mistral --config-format mistral --load-format mistral --reasoning-parser mistral`、可选 `ENABLE_NOTHINK_PATCH=1`（[mistral5_nothink_site/](mistral5_nothink_site/) 并发安全控制 token 注入）及多 LoRA / RL 热更新支持：
+
+```bash
+# 仅打印命令
+DRY_RUN=1 ./serve_mistral5_nano.sh
+# 启用服务端 no-thinking 补丁 + 多 LoRA 挂载 + RL 热更新
+ENABLE_NOTHINK_PATCH=1 ENABLE_LORA=1 ALLOW_RUNTIME_LORA_UPDATE=1 ./serve_mistral5_nano.sh
+# 探针验证 no_think 策略与视觉输入
+python3 ../tools/mistral5_probe_nothink.py --api-base http://127.0.0.1:8001/v1 --model mistral5-nano
+```

@@ -9,6 +9,7 @@
 5. [Qwen3.5-27B 专项说明](qwen35_27b.md)：结构、B300/RTX 推理、MS-SWIFT 训练以及 FP8/NVFP4。
 6. [Qwen3.5-27B 结构详解](qwen35_27b_architecture.md)：官方尺寸、GDN/全注意力投影、视觉 merger、参数分布和缓存推导。
 7. [Qwen3.5-27B 量化方案](qwen35_27b_quantization.md)：实际 FP8 字节数、NVFP4A16/W4A4 边界、硬件选择及自训 JEV 的验证流程。
+8. [Mistral 5 Nano 4×B300 冻结基模 LoRA 方案](mistral5_nano_4xb300_lora.md)：冻结原生 MXFP4/MXFP8/BF16 基模、Tier 1/Tier 2 LoRA、80/20 `no_think` SFT、分离式 LoRA-RL 与多 LoRA vLLM 推理。
 
 27B 的固定 revision、配置摘要与推导数据见 [来源快照](../research_snapshots/qwen35_27b_source_summary_2026_11_08.json)。
 

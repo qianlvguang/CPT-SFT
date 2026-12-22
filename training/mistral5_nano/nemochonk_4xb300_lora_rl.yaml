@@ -1,0 +1,66 @@
+# 4xB300 Split-Topology Frozen-Base LoRA RL (GRPO / GSPO / OPD) Reference Config
+# Actor & Reference SHARE the exact same frozen MXFP4 base weights (0 extra Ref VRAM).
+# Rollout vLLM servers stay resident on official MXFP4 and hot-reload LoRA deltas only.
+
+experiment:
+  name: mistral5_nano_lora_rl_4xb300
+  algorithm: grpo
+  base_model: mistralai/NemoChonk-Nano-95B-A7B-Preview
+  init_lora_adapter: output/mistral5_lora_sft_4xb300
+  output_dir: output/mistral5_lora_rl_4xb300
+
+topology:
+  mode: split_4xb300
+  actor:
+    gpus: [0, 1]
+    strategy: fsdp2
+    tp_size: 1
+    cp_size: 1
+    ep_size: 2
+    freeze_base: true
+    share_base_with_reference: true
+    disable_lora_for_ref_logprobs: true
+  rollout:
+    gpus: [2, 3]
+    engine: vllm
+    replicas: 2
+    tensor_parallel_size: 1
+    ports: [8001, 8002]
+    enable_mtp: true
+    enable_lora: true
+    max_lora_rank: 64
+    allow_runtime_lora_updating: true
+    env:
+      VLLM_ALLOW_RUNTIME_LORA_UPDATING: "True"
+
+lora_sync:
+  sync_every_step: 1
+  delta_only: true
+  expected_payload_mb: "50-300"
+  never_merge_and_requantize: true
+
+rollout_sampling:
+  group_size: 8
+  max_prompt_len: 4096
+  max_new_tokens: 512
+  temperature: 0.7
+  top_p: 0.95
+  mode_mix:
+    no_think: 0.80
+    effort_low: 0.20
+
+reward:
+  correctness_weight: 1.0
+  abstention_weight: 1.0
+  format_weight: 0.2
+  nothink_zero_leak_bonus: 0.2
+  nothink_leak_penalty: -0.5
+
+optimization:
+  kl_beta: 0.02
+  clip_ratio: 0.2
+  lr: 2.0e-5
+  warmup_ratio: 0.05
+  max_grad_norm: 1.0
+  total_steps: 500
+  save_every_steps: 100
