@@ -10,6 +10,11 @@ model:
   torch_dtype: bfloat16
   freeze_vision_tower: true
   freeze_router: true
+  # Step-0 frozen 4-bit storage guard: assert MXFP4 routed experts stay packed uint8+E8M0
+  # (~16-25 GiB/GPU on EP=4) instead of silently upcasting 86B experts to BF16.
+  freeze_base_mxfp4: true
+  storage_guard: MXFP4ExpertStorageMixin
+  max_base_weight_gib_per_gpu: 30.0
 
 backend:
   _target_: nemo_automodel.components.backends.fsdp2.FSDP2Backend
@@ -50,6 +55,7 @@ peft:
     - "*vision*"
     - "*router*"
     - "*gate.weight"
+    - "*experts*"
   # Tier 2 (Optional heavy knowledge injection on 512 routed experts):
   #   Use training/mistral5_nano/frozen_mxfp4_lora.py FrozenMXFP4GroupedLinear (rank 8-16),
   #   and verify target vLLM --enable-lora supports 3D MoE expert LoRA before serving.
@@ -64,7 +70,11 @@ processor:
   pretrained_model_name_or_path: mistralai/NemoChonk-Nano-95B-A7B-Preview
   mode: finetuning
   reasoning_effort: low
-  empty_thinking_block: true
+  # CRITICAL: keep global empty_thinking_block=false so the 20% effort_low rows retain
+  # their non-empty [THINK]...[/THINK] traces; gate empty [THINK][/THINK] per-row via
+  # record["empty_thinking_block"] / messages[-1]["thinking"] == "" from prepare_nothink_sft_data.py.
+  empty_thinking_block: false
+  per_row_empty_thinking_block: true
 
 dataset:
   _target_: nemo_automodel.components.datasets.vlm.datasets.make_packed_sft_dataset

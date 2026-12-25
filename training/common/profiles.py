@@ -559,3 +559,524 @@ def validate_topology_and_lora(
                 "qwen38_flash_next on 4xB300 cannot run vLLM colocate (~70 GiB/GPU weights); use --vllm-mode server."
             )
     return warnings
+
+
+# ---------------------------------------------------------------------------
+# Unified 4xB300 Quantized-Base LoRA & Merge/Update Single Source of Truth
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class MergeUpdatePolicy:
+    policy_id: str
+    display_name: str
+    summary: str
+    allows_4bit_expert_merge: bool
+    requires_qad_or_qat: bool
+    requires_bf16_master: bool
+    recommended_stages: tuple[str, ...]
+    max_logit_kl_nats: float = 0.02
+    min_router_top10_agreement: float = 0.97
+    max_scale_flip_rate: float = 0.01
+    max_accuracy_drop_pp: float = 0.30
+    max_nothink_leak_count: float = 0.0
+    notes: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class QuantLoRATopology:
+    stage: str  # "sft" | "rl_split" | "serving_dp4_tp1" | "serving_tp2"
+    gpus: int
+    backend: str
+    strategy: str
+    actor_gpus: tuple[int, ...]
+    rollout_gpus: tuple[int, ...]
+    tp: int
+    ep: int
+    pp: int
+    ple_cpu_offload: bool
+    estimated_base_vram_gib_per_gpu: float
+    estimated_rollout_vram_gib_per_gpu: float
+    transient_dequant_buffer_gib_max: float
+    free_vram_headroom_gib_per_gpu: float
+    zero_extra_ref_vram: bool
+    notes: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class QuantLoRATierSpec:
+    tier_id: str  # "tier1_dense_safe" | "tier2_routed_experts"
+    summary: str
+    target_modules: tuple[str, ...]
+    exclude_modules: tuple[str, ...]
+    rank: int
+    alpha: int
+    dropout: float
+    estimated_trainable_params_m: float
+    estimated_rl_sync_payload_mb: str
+    vllm_lora_ready: bool
+    vllm_caveats: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class QuantLoRAProfile:
+    family_id: str
+    display_name: str
+    default_hf_id: str
+    has_official_bf16_master: bool
+    total_params_b: float
+    trunk_params_b: float
+    active_params_b: float
+    num_layers: int
+    num_experts: int
+    top_k_experts: int
+    has_shared_expert: bool
+    ple_params_b: float
+    mtp_params_b: float
+    quant_layout_id: str
+    routed_expert_format: str  # "mxfp4" | "nvfp4"
+    routed_expert_bits_per_param: float
+    dense_layer_format: str  # "mxfp8" | "fp8"
+    bf16_keep_subsystems: tuple[str, ...]
+    packed_gpu_weight_gib: float
+    bf16_full_weight_gib: float
+    mandatory_ple_cpu_offload_on_4gpu: bool
+    primary_train_backend: str
+    required_frozen_storage_mixin: str
+    default_merge_policies: dict[str, str]
+    topologies: dict[str, QuantLoRATopology]
+    tiers: dict[str, QuantLoRATierSpec]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "family_id": self.family_id,
+            "display_name": self.display_name,
+            "default_hf_id": self.default_hf_id,
+            "has_official_bf16_master": self.has_official_bf16_master,
+            "total_params_b": self.total_params_b,
+            "trunk_params_b": self.trunk_params_b,
+            "active_params_b": self.active_params_b,
+            "num_layers": self.num_layers,
+            "num_experts": self.num_experts,
+            "top_k_experts": self.top_k_experts,
+            "has_shared_expert": self.has_shared_expert,
+            "ple_params_b": self.ple_params_b,
+            "mtp_params_b": self.mtp_params_b,
+            "quant_layout_id": self.quant_layout_id,
+            "routed_expert_format": self.routed_expert_format,
+            "routed_expert_bits_per_param": self.routed_expert_bits_per_param,
+            "dense_layer_format": self.dense_layer_format,
+            "bf16_keep_subsystems": list(self.bf16_keep_subsystems),
+            "packed_gpu_weight_gib": self.packed_gpu_weight_gib,
+            "bf16_full_weight_gib": self.bf16_full_weight_gib,
+            "mandatory_ple_cpu_offload_on_4gpu": self.mandatory_ple_cpu_offload_on_4gpu,
+            "primary_train_backend": self.primary_train_backend,
+            "required_frozen_storage_mixin": self.required_frozen_storage_mixin,
+            "default_merge_policies": dict(self.default_merge_policies),
+            "topologies": {k: v.to_dict() for k, v in self.topologies.items()},
+            "tiers": {k: v.to_dict() for k, v in self.tiers.items()},
+        }
+
+
+MERGE_UPDATE_POLICIES: dict[str, MergeUpdatePolicy] = {
+    "zero_merge_adapter_only": MergeUpdatePolicy(
+        policy_id="zero_merge_adapter_only",
+        display_name="Zero-Merge Adapter Continuation (Immutable 4-bit Base)",
+        summary="Keep 4-bit base strictly frozen forever; SFT LoRA initializes RL LoRA; vLLM hot-reloads LoRA deltas.",
+        allows_4bit_expert_merge=False,
+        requires_qad_or_qat=False,
+        requires_bf16_master=False,
+        recommended_stages=("sft", "rl_split", "prod_default"),
+        notes="0% double-quant drift, 0% E8M0/E4M3 scale cliff, 0 extra Ref VRAM, 100-350 MB/step Tier-1 RL sync.",
+    ),
+    "selective_non_expert_merge": MergeUpdatePolicy(
+        policy_id="selective_non_expert_merge",
+        display_name="Selective / Hybrid Merge (BF16 & FP8/MXFP8 Non-Expert Layers Only)",
+        summary="Fold Tier-1 LoRA ONLY into BF16/FP8/MXFP8 Attention, GDP/GDN, and Shared Expert; never touch 4-bit routed experts.",
+        allows_4bit_expert_merge=False,
+        requires_qad_or_qat=False,
+        requires_bf16_master=False,
+        recommended_stages=("multi_iter_cpt_to_sft", "prod_zero_overhead"),
+        notes="Eliminates vLLM LoRA serving overhead while leaving 85-97% 4-bit routed expert mass bit-identical.",
+    ),
+    "adapter_concat_svd": MergeUpdatePolicy(
+        policy_id="adapter_concat_svd",
+        display_name="Multi-Stage Adapter Stacking + FP32 Exact Concat / Bounded SVD",
+        summary="Consolidate CPT+SFT+RL adapters purely in FP32 via bit-exact [A1;A2]/[s1*B1,s2*B2] concat or >=99% energy SVD.",
+        allows_4bit_expert_merge=False,
+        requires_qad_or_qat=False,
+        requires_bf16_master=False,
+        recommended_stages=("multi_iter_cpt_to_sft", "multi_iter_sft_to_rl"),
+        notes="0% 4-bit base mutation; emits a single standard vLLM adapter (e.g. r=32+32 -> exact r=64).",
+    ),
+    "dequant_merge_requant_guarded": MergeUpdatePolicy(
+        policy_id="dequant_merge_requant_guarded",
+        display_name="Guarded Full Merge + ModelOpt NVFP4/MXFP4 Re-Quantize with QAD",
+        summary="Hard-blocked on 4-bit routed experts unless explicit override + QAD recovery (or Qwen3.8 BF16-master merge + QAD).",
+        allows_4bit_expert_merge=True,
+        requires_qad_or_qat=True,
+        requires_bf16_master=True,
+        recommended_stages=("major_milestone_release",),
+        notes="Preferred ONLY for Qwen3.8 Tier-2 major releases from official BF16 master + QAD (arXiv:2601.20088). Avoid on Mistral 5 Nano.",
+    ),
+}
+
+
+QUANT_LORA_PROFILES: dict[str, QuantLoRAProfile] = {
+    "mistral5_nano": QuantLoRAProfile(
+        family_id="mistral5_nano",
+        display_name="Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, Native MXFP4/MXFP8/BF16)",
+        default_hf_id="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        has_official_bf16_master=False,
+        total_params_b=95.2,
+        trunk_params_b=95.2,
+        active_params_b=6.7,
+        num_layers=72,
+        num_experts=512,
+        top_k_experts=10,
+        has_shared_expert=True,
+        ple_params_b=0.0,
+        mtp_params_b=0.0,
+        quant_layout_id="mxfp4_experts+mxfp8_dense+bf16_gdp_router",
+        routed_expert_format="mxfp4",
+        routed_expert_bits_per_param=4.25,
+        dense_layer_format="mxfp8",
+        bf16_keep_subsystems=("router", "gdp_controls", "vision", "embedding", "lm_head", "norm", "mtp"),
+        packed_gpu_weight_gib=63.0,
+        bf16_full_weight_gib=190.4,
+        mandatory_ple_cpu_offload_on_4gpu=False,
+        primary_train_backend="nemo_automodel",
+        required_frozen_storage_mixin="MXFP4ExpertStorageMixin",
+        default_merge_policies={
+            "sft": "zero_merge_adapter_only",
+            "rl_split": "zero_merge_adapter_only",
+            "multi_iter": "adapter_concat_svd",
+            "prod_default": "zero_merge_adapter_only",
+            "prod_zero_overhead": "selective_non_expert_merge",
+        },
+        topologies={
+            "sft": QuantLoRATopology(
+                stage="sft",
+                gpus=4,
+                backend="nemo_automodel",
+                strategy="fsdp2_ep4",
+                actor_gpus=(0, 1, 2, 3),
+                rollout_gpus=(),
+                tp=1,
+                ep=4,
+                pp=1,
+                ple_cpu_offload=False,
+                estimated_base_vram_gib_per_gpu=22.0,
+                estimated_rollout_vram_gib_per_gpu=0.0,
+                transient_dequant_buffer_gib_max=1.8,
+                free_vram_headroom_gib_per_gpu=240.0,
+                zero_extra_ref_vram=True,
+                notes="4xB300 FSDP2 + EP=4 + HybridEP; assert MXFP4ExpertStorageMixin avoids silent BF16 upcast.",
+            ),
+            "rl_split": QuantLoRATopology(
+                stage="rl_split",
+                gpus=4,
+                backend="nemo_rl_automodel_vllm",
+                strategy="split_2actor_2rollout",
+                actor_gpus=(0, 1),
+                rollout_gpus=(2, 3),
+                tp=1,
+                ep=2,
+                pp=1,
+                ple_cpu_offload=False,
+                estimated_base_vram_gib_per_gpu=35.0,
+                estimated_rollout_vram_gib_per_gpu=63.0,
+                transient_dequant_buffer_gib_max=2.5,
+                free_vram_headroom_gib_per_gpu=200.0,
+                zero_extra_ref_vram=True,
+                notes="GPU 0-1 Actor+Ref (EP=2, disable LoRA for Ref) + GPU 2-3 2x DP1 TP1 vLLM MXFP4 hot-reloading Tier-1 LoRA.",
+            ),
+            "serving_dp4_tp1": QuantLoRATopology(
+                stage="serving_dp4_tp1",
+                gpus=4,
+                backend="vllm",
+                strategy="dp4_tp1",
+                actor_gpus=(),
+                rollout_gpus=(0, 1, 2, 3),
+                tp=1,
+                ep=1,
+                pp=1,
+                ple_cpu_offload=False,
+                estimated_base_vram_gib_per_gpu=63.0,
+                estimated_rollout_vram_gib_per_gpu=63.0,
+                transient_dequant_buffer_gib_max=0.0,
+                free_vram_headroom_gib_per_gpu=200.0,
+                zero_extra_ref_vram=True,
+                notes="4 independent vLLM replicas on 4xB300 (~200 GiB KV cache/GPU + multi-LoRA slots).",
+            ),
+            "serving_tp2": QuantLoRATopology(
+                stage="serving_tp2",
+                gpus=4,
+                backend="vllm",
+                strategy="tp2",
+                actor_gpus=(),
+                rollout_gpus=(0, 1, 2, 3),
+                tp=2,
+                ep=1,
+                pp=1,
+                ple_cpu_offload=False,
+                estimated_base_vram_gib_per_gpu=32.0,
+                estimated_rollout_vram_gib_per_gpu=32.0,
+                transient_dequant_buffer_gib_max=0.0,
+                free_vram_headroom_gib_per_gpu=230.0,
+                zero_extra_ref_vram=True,
+                notes="2x DP2 TP2 for 256K-1M long-context low-TTFT serving.",
+            ),
+        },
+        tiers={
+            "tier1_dense_safe": QuantLoRATierSpec(
+                tier_id="tier1_dense_safe",
+                summary="Attention (q/k/v/o_proj) + GDP linear-attn + Shared Expert; freeze Vision/Router/512 MXFP4 Experts",
+                target_modules=("*_proj",),
+                exclude_modules=("*vision*", "*router*", "*gate.weight", "*experts*"),
+                rank=64,
+                alpha=128,
+                dropout=0.05,
+                estimated_trainable_params_m=320.0,
+                estimated_rl_sync_payload_mb="100-350",
+                vllm_lora_ready=True,
+                vllm_caveats="100% compatible with vLLM --enable-lora & VLLM_ALLOW_RUNTIME_LORA_UPDATING=True.",
+            ),
+            "tier2_routed_experts": QuantLoRATierSpec(
+                tier_id="tier2_routed_experts",
+                summary="Tier 1 + 512 MXFP4 routed experts 3D Grouped LoRA (r=8)",
+                target_modules=("*_proj", "*experts*"),
+                exclude_modules=("*vision*", "*router*", "*gate.weight"),
+                rank=8,
+                alpha=16,
+                dropout=0.05,
+                estimated_trainable_params_m=1700.0,
+                estimated_rl_sync_payload_mb="2400-4400",
+                vllm_lora_ready=False,
+                vllm_caveats="Requires strict vLLM FusedMoE MXFP4 LoRA smoke gate (check VLLM_STRICT_QUANT_SCHEME & no silent BF16 fallback).",
+            ),
+        },
+    ),
+    "qwen38_flash_next": QuantLoRAProfile(
+        family_id="qwen38_flash_next",
+        display_name="Qwen3.8-Flash-Next Quantized (125B/6B MoE NVFP4/MXFP4 + FP8 Dense + 51B PLE Offload)",
+        default_hf_id="nvidia/Qwen3.8-Flash-Next-NVFP4",
+        has_official_bf16_master=True,
+        total_params_b=180.0,
+        trunk_params_b=125.0,
+        active_params_b=6.0,
+        num_layers=48,
+        num_experts=512,
+        top_k_experts=10,
+        has_shared_expert=True,
+        ple_params_b=51.0,
+        mtp_params_b=4.0,
+        quant_layout_id="nvfp4_or_mxfp4_experts+fp8_dense+bf16_ple_gdn_router",
+        routed_expert_format="nvfp4",
+        routed_expert_bits_per_param=4.5,
+        dense_layer_format="fp8",
+        bf16_keep_subsystems=("router", "gated_residual", "ple", "mtp", "gdn_controls", "vision", "embedding", "lm_head", "norm"),
+        packed_gpu_weight_gib=85.0,
+        bf16_full_weight_gib=335.0,
+        mandatory_ple_cpu_offload_on_4gpu=True,
+        primary_train_backend="nemo_automodel",
+        required_frozen_storage_mixin="NVFP4ExpertStorageMixin",
+        default_merge_policies={
+            "sft": "zero_merge_adapter_only",
+            "rl_split": "zero_merge_adapter_only",
+            "multi_iter": "adapter_concat_svd",
+            "prod_default": "zero_merge_adapter_only",
+            "prod_zero_overhead": "selective_non_expert_merge",
+        },
+        topologies={
+            "sft": QuantLoRATopology(
+                stage="sft",
+                gpus=4,
+                backend="nemo_automodel",
+                strategy="fsdp2_ep4",
+                actor_gpus=(0, 1, 2, 3),
+                rollout_gpus=(),
+                tp=1,
+                ep=4,
+                pp=1,
+                ple_cpu_offload=True,
+                estimated_base_vram_gib_per_gpu=26.0,
+                estimated_rollout_vram_gib_per_gpu=0.0,
+                transient_dequant_buffer_gib_max=1.3,
+                free_vram_headroom_gib_per_gpu=235.0,
+                zero_extra_ref_vram=True,
+                notes="4xB300 EP=4 + mandatory PLE_CPU_OFFLOAD=1 (~26 GiB/GPU NVFP4 base vs ~70 GiB/GPU BF16 trunk).",
+            ),
+            "rl_split": QuantLoRATopology(
+                stage="rl_split",
+                gpus=4,
+                backend="nemo_rl_automodel_vllm",
+                strategy="split_2actor_2rollout",
+                actor_gpus=(0, 1),
+                rollout_gpus=(2, 3),
+                tp=1,
+                ep=2,
+                pp=1,
+                ple_cpu_offload=True,
+                estimated_base_vram_gib_per_gpu=40.0,
+                estimated_rollout_vram_gib_per_gpu=85.0,
+                transient_dequant_buffer_gib_max=2.52,
+                free_vram_headroom_gib_per_gpu=180.0,
+                zero_extra_ref_vram=True,
+                notes="NVFP4 + PLE_CPU_OFFLOAD unlocks single-GPU TP=1 rollout (2x DP1 TP1 on GPU 2-3, ~180 GiB KV/GPU) + EP=2 Actor (0 Ref VRAM).",
+            ),
+            "serving_dp4_tp1": QuantLoRATopology(
+                stage="serving_dp4_tp1",
+                gpus=4,
+                backend="vllm",
+                strategy="dp4_tp1",
+                actor_gpus=(),
+                rollout_gpus=(0, 1, 2, 3),
+                tp=1,
+                ep=1,
+                pp=1,
+                ple_cpu_offload=True,
+                estimated_base_vram_gib_per_gpu=85.0,
+                estimated_rollout_vram_gib_per_gpu=85.0,
+                transient_dequant_buffer_gib_max=0.0,
+                free_vram_headroom_gib_per_gpu=180.0,
+                zero_extra_ref_vram=True,
+                notes="DP4xTP1 w/ VLLM_PLE_CPU_OFFLOAD=1 (~85 GiB/GPU trunk + ~47.5 GiB Host FP8 PLE; fits GPU-resident FP8 PLE at ~133 GiB too).",
+            ),
+            "serving_tp2": QuantLoRATopology(
+                stage="serving_tp2",
+                gpus=4,
+                backend="vllm",
+                strategy="tp2",
+                actor_gpus=(),
+                rollout_gpus=(0, 1, 2, 3),
+                tp=2,
+                ep=1,
+                pp=1,
+                ple_cpu_offload=True,
+                estimated_base_vram_gib_per_gpu=45.0,
+                estimated_rollout_vram_gib_per_gpu=45.0,
+                transient_dequant_buffer_gib_max=0.0,
+                free_vram_headroom_gib_per_gpu=220.0,
+                zero_extra_ref_vram=True,
+                notes="2x DP2 TP2 (num_kv_heads=2 divisible by TP=2) for 256K long-context low-latency serving.",
+            ),
+        },
+        tiers={
+            "tier1_dense_safe": QuantLoRATierSpec(
+                tier_id="tier1_dense_safe",
+                summary="Shared Expert + GDN/QSA main projections + optional Aligner; freeze Router/51B PLE/MTP/512 NVFP4 Experts",
+                target_modules=("shared_expert", "in_proj", "out_proj", "linear_qkv", "linear_proj"),
+                exclude_modules=("*router*", "*mlp.gate*", "*ple*", "*ngram*", "*mtp*", "*experts*", "*indexer*", "*vision*"),
+                rank=32,
+                alpha=64,
+                dropout=0.05,
+                estimated_trainable_params_m=240.0,
+                estimated_rl_sync_payload_mb="100-350",
+                vllm_lora_ready=True,
+                vllm_caveats="Avoids vLLM FusedMoE NVFP4 LoRA bugs (#42629/#48862); check vllm#54765 fix for FP8 PLE weight_scale.",
+            ),
+            "tier2_routed_experts": QuantLoRATierSpec(
+                tier_id="tier2_routed_experts",
+                summary="Tier 1 + 512 NVFP4 routed experts LoRA (r=8; 1.887B LoRA params across 48L x 512E)",
+                target_modules=("all-linear",),
+                exclude_modules=("*router*", "*mlp.gate*", "*ple*", "*ngram*", "*mtp*", "*indexer*", "*vision*"),
+                rank=8,
+                alpha=32,
+                dropout=0.05,
+                estimated_trainable_params_m=1887.4,
+                estimated_rl_sync_payload_mb="3700-4000",
+                vllm_lora_ready=False,
+                vllm_caveats="vLLM NVFP4 FusedMoE LoRA (#42629/#48862) high-risk; prefer BF16-master merge + ModelOpt NVFP4 QAD for milestone release.",
+            ),
+        },
+    ),
+}
+
+_QUANT_LORA_ALIASES: dict[str, str] = {
+    "mistral5_nano": "mistral5_nano",
+    "mistral5-nano": "mistral5_nano",
+    "nemochonk": "mistral5_nano",
+    "nemochonk-nano": "mistral5_nano",
+    "nemochonk-nano-95b-a7b-preview": "mistral5_nano",
+    "qwen38_flash_next": "qwen38_flash_next",
+    "qwen3.8-flash-next": "qwen38_flash_next",
+    "qwen3_8_flash_next": "qwen38_flash_next",
+    "qwen38_flash_next_nvfp4": "qwen38_flash_next",
+    "flash_next": "qwen38_flash_next",
+}
+
+
+def resolve_quant_lora_profile(family: str) -> QuantLoRAProfile:
+    key = str(family or "").strip().lower()
+    canonical = _QUANT_LORA_ALIASES.get(key)
+    if canonical and canonical in QUANT_LORA_PROFILES:
+        return QUANT_LORA_PROFILES[canonical]
+    raise ValueError(
+        f"Unsupported quant-lora model_family={family!r}; expected one of {sorted(QUANT_LORA_PROFILES)}"
+    )
+
+
+def validate_quant_lora_config(
+    profile: QuantLoRAProfile,
+    *,
+    stage: str,
+    gpus: int = 4,
+    tier_id: str = "tier1_dense_safe",
+    merge_policy_id: str | None = None,
+    ple_cpu_offload: bool | None = None,
+    allow_tier2_unverified: bool = False,
+) -> list[str]:
+    """Validate 4xB300 quantized-base LoRA topology, PLE offload, tier, and merge policy."""
+    warnings: list[str] = []
+    if gpus != 4:
+        raise ValueError(f"Unified Quant-LoRA profiles target 4xB300 (gpus=4), got gpus={gpus}")
+    if stage not in profile.topologies:
+        raise ValueError(f"Unsupported stage={stage!r} for {profile.family_id}; expected {sorted(profile.topologies)}")
+    if tier_id not in profile.tiers:
+        raise ValueError(f"Unsupported tier_id={tier_id!r}; expected {sorted(profile.tiers)}")
+
+    eff_ple = profile.topologies[stage].ple_cpu_offload if ple_cpu_offload is None else ple_cpu_offload
+    if profile.mandatory_ple_cpu_offload_on_4gpu and not eff_ple and stage in ("sft", "rl_split"):
+        raise ValueError(
+            f"{profile.family_id} on 4xB300 ({stage}) requires ple_cpu_offload=True "
+            f"(51B PLE ~95 GiB BF16 / ~47.5 GiB FP8 must stay offloaded during training)."
+        )
+
+    eff_policy = merge_policy_id or profile.default_merge_policies.get(stage, "zero_merge_adapter_only")
+    if eff_policy not in MERGE_UPDATE_POLICIES:
+        raise ValueError(f"Unknown merge_policy={eff_policy!r}; expected {sorted(MERGE_UPDATE_POLICIES)}")
+    if stage == "rl_split" and eff_policy != "zero_merge_adapter_only":
+        raise ValueError(
+            f"RL rollout sync ({stage}) MUST use merge_policy='zero_merge_adapter_only'; got {eff_policy!r}. "
+            "Never merge/requantize inside an RL loop."
+        )
+    if eff_policy == "dequant_merge_requant_guarded" and not profile.has_official_bf16_master:
+        warnings.append(
+            f"{profile.family_id} has NO official BF16 master checkpoint; dequant-merge-requant is destructive "
+            "and requires full QAD recovery from the pre-merge LoRA teacher."
+        )
+
+    tier = profile.tiers[tier_id]
+    if not tier.vllm_lora_ready:
+        msg = (
+            f"Tier '{tier_id}' targets 512 4-bit routed experts ({tier.estimated_rl_sync_payload_mb} MB RL sync). "
+            f"Caveat: {tier.vllm_caveats}"
+        )
+        if not allow_tier2_unverified and stage == "rl_split":
+            raise ValueError(
+                f"{msg} Pass allow_tier2_unverified=True only after passing vLLM FusedMoE strict-quant smoke test."
+            )
+        warnings.append(msg)
+
+    return warnings
+

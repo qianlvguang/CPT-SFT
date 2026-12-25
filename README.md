@@ -8,7 +8,7 @@
 1. **`qwen35_27b`（Qwen3.5-27B Dense）**：64 层（48 GDN + 16 FullAttn），`num_kv_heads=4`
 2. **`qwen4_35b_a3b`（Qwen4-35B-A3B MoE + 20.5B PLE）**：40 层（30 GDN + 10 QSA），256 专家 Top-8 + 共享专家，`num_kv_heads=2`
 3. **`qwen38_flash_next`（Qwen3.8-Flash-Next MoE + 51B PLE）**：48 层（36 GDN + 12 QSA），512 专家 Top-10 + 共享专家，`num_kv_heads=2`
-4. **`mistral5_nano`（Mistral 5 Nano / NemoChonk-Nano-95B-A7B）**：95.2B 总参 / 6.7B 激活，72 子层 GDP 线性注意力 + 512 专家 Top-10 + 共享专家（原生 MXFP4/MXFP8/BF16）；采用 **4×B300 冻结基模 LoRA（`NeMo AutoModel` + `vLLM --enable-lora`）**，详见 [`docs/model_guide/mistral5_nano_4xb300_lora.md`](docs/model_guide/mistral5_nano_4xb300_lora.md)
+4. **`mistral5_nano`（Mistral 5 Nano / NemoChonk-Nano-95B-A7B）**：95.2B 总参 / 6.7B 激活，72 子层 GDP 线性注意力 + 512 专家 Top-10 + 共享专家（原生 MXFP4/MXFP8/BF16）；采用 **4×B300 冻结基模 LoRA（`NeMo AutoModel` + `NeMo-RL` SAPO/CHORD/TIS + `vLLM --enable-lora`）**，详见 [`docs/model_guide/mistral5_nano_4xb300_lora.md`](docs/model_guide/mistral5_nano_4xb300_lora.md) 与 **4×B300 双模型统一 Quant-LoRA + SAPO + Merge/Update 方案** [`docs/model_guide/quant_lora_4xb300_unified.md`](docs/model_guide/quant_lora_4xb300_unified.md)
 
 ## 四阶段训练主线（`Qwen3.8-Flash-Next`）
 完整蓝图与各阶段职责边界见 [`docs/four_stage_pipeline_guide.md`](docs/four_stage_pipeline_guide.md)。本仓库重点维护 **Stage 1（CPT）** 与 **Stage 3（通用回调：SFT 主线 + 可选 SFT→RL 扩展）**，同时提供 Stage 2 契约/预设并完整保留全部 GRPO/SAPO/CHORD RL 路线；Stage 4（专项 OPD 蒸馏）由下游外部环节承接。
@@ -25,7 +25,10 @@ python3 training/cpt/validate_dataset.py --dataset schema/examples/cpt_text_exam
 python3 training/post/validate_post_dataset.py --mode sft --dataset schema/examples/sft_audit_example.jsonl
 bash training/cpt/run_cpt.sh --model-family qwen4_35b_a3b --gpus 8 --model Qwen/Qwen4-35B-A3B --dataset schema/examples/cpt_multimodal_example.jsonl --train-iters 100
 bash training/post/run_post.sh --route rl_chord --model-family qwen35_27b --gpus 8 --model Qwen/Qwen3.5-27B --sft-dataset schema/examples/sft_audit_example.jsonl
-# Mistral 5 Nano（4×B300 冻结基模 LoRA / 多 LoRA vLLM 推理）
-DRY_RUN=1 ENABLE_LORA=1 bash inference/serve_mistral5_nano.sh
+# Mistral 5 Nano 与 量化 Qwen3.8-Flash-Next（4×B300 统一 Quant-LoRA / SAPO RL / 多 LoRA vLLM 推理）
+bash training/quant_lora/run_quant_lora.sh --model-family mistral5_nano --stage rl_split
 bash training/mistral5_nano/launch_4xb300_lora_sft.sh
+bash training/mistral5_nano/launch_4xb300_lora_rl.sh
+DRY_RUN=1 ENABLE_LORA=1 bash inference/serve_mistral5_nano.sh
+DRY_RUN=1 ENABLE_LORA=1 bash inference/serve_qwen38_quant_lora.sh
 ```

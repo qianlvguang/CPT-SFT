@@ -41,8 +41,15 @@ except ImportError:  # pragma: no cover - offline/unit-test fallback
 
 REWARD_VERSION = "ip_caption_rl/4.3.0-tiered"
 
-_THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.S | re.I)
-_CTRL_TOKEN_RE = re.compile(r"<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>|<image>", re.I)
+_QWEN_THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.S | re.I)
+_MISTRAL_THINK_BLOCK_RE = re.compile(r"\[THINK\](.*?)\[/THINK\]", re.S | re.I)
+_THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>|\[THINK\](.*?)\[/THINK\]", re.S | re.I)
+_THINK_TAG_RE = re.compile(r"</?think>|\[/?THINK\]", re.I)
+_LEADING_EMPTY_MISTRAL_THINK_RE = re.compile(r"^\s*\[THINK\]\s*\[/THINK\]\s*", re.I)
+_CTRL_TOKEN_RE = re.compile(
+    r"<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>|<image>|\[/?INST\]|\[/?SYSTEM_PROMPT\]|\[TOOL_CALLS\]|</?s>",
+    re.I,
+)
 _JSON_OBJ_RE = re.compile(r"\{.*\}", re.S)
 _CJK_OR_WORD_RE = re.compile(r"[\u4e00-\u9fff]|[a-zA-Z0-9_]+")
 
@@ -339,21 +346,49 @@ def _load_reward_guard() -> Any:
 
 
 def _split_think_and_answer(text: str) -> tuple[str, str, bool, bool]:
-    """Returns (think_text, answer_text, has_think, is_balanced)."""
+    """Returns (think_text, answer_text, has_think, is_balanced) for <think> or [THINK]."""
     s = str(text or "")
-    open_cnt = len(re.findall(r"<think>", s, re.I))
-    close_cnt = len(re.findall(r"</think>", s, re.I))
-    if open_cnt == 0 and close_cnt == 1:
+    q_open = len(re.findall(r"<think>", s, re.I))
+    q_close = len(re.findall(r"</think>", s, re.I))
+    m_open = len(re.findall(r"\[THINK\]", s, re.I))
+    m_close = len(re.findall(r"\[/THINK\]", s, re.I))
+    has_qwen = (q_open + q_close) > 0
+    has_mistral = (m_open + m_close) > 0
+    if not has_qwen and not has_mistral:
+        return "", s.strip(), False, True
+    if has_qwen and has_mistral:
+        thinks = [
+            (m.group(1) if m.group(1) is not None else (m.group(2) or ""))
+            for m in _THINK_BLOCK_RE.finditer(s)
+        ]
+        ans = _THINK_TAG_RE.sub("", _THINK_BLOCK_RE.sub("", s)).strip()
+        return "\n".join(t.strip() for t in thinks if t.strip()).strip(), ans, True, False
+    if has_mistral:
+        lead_empty = _LEADING_EMPTY_MISTRAL_THINK_RE.match(s)
+        if m_open == 1 and m_close == 1 and lead_empty is not None:
+            return "", s[lead_empty.end() :].strip(), False, True
+        if m_open == 0 and m_close == 1:
+            m_end = re.search(r"\[/THINK\]", s, re.I)
+            idx = m_end.start() if m_end is not None else 0
+            return s[:idx].strip(), s[idx + len("[/THINK]") :].strip(), True, True
+        balanced = m_open == m_close
+        thinks = _MISTRAL_THINK_BLOCK_RE.findall(s)
+        ans = _MISTRAL_THINK_BLOCK_RE.sub("", s).strip()
+        if _THINK_TAG_RE.search(ans):
+            balanced = False
+            ans = _THINK_TAG_RE.sub("", ans).strip()
+        return "\n".join(thinks).strip(), ans, True, balanced
+    if q_open == 0 and q_close == 1:
         idx = s.lower().find("</think>")
         think = s[:idx].strip()
         ans = s[idx + len("</think>") :].strip()
         return think, ans, True, True
-    balanced = open_cnt == close_cnt
-    if open_cnt == 0 and close_cnt == 0:
-        return "", s.strip(), False, True
-    thinks = _THINK_BLOCK_RE.findall(s)
-    ans = _THINK_BLOCK_RE.sub("", s).strip()
-    ans = re.sub(r"</?think>", "", ans, flags=re.I).strip()
+    balanced = q_open == q_close
+    thinks = _QWEN_THINK_BLOCK_RE.findall(s)
+    ans = _QWEN_THINK_BLOCK_RE.sub("", s).strip()
+    if _THINK_TAG_RE.search(ans):
+        balanced = False
+        ans = _THINK_TAG_RE.sub("", ans).strip()
     return "\n".join(thinks).strip(), ans, True, balanced
 
 

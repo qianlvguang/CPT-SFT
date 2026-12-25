@@ -96,8 +96,22 @@ vLLM 主要用于推理服务，并不是完整的训练框架。B300 上使用 
 ```bash
 # 仅打印命令
 DRY_RUN=1 ./serve_mistral5_nano.sh
-# 启用服务端 no-thinking 补丁 + 多 LoRA 挂载 + RL 热更新
-ENABLE_NOTHINK_PATCH=1 ENABLE_LORA=1 ALLOW_RUNTIME_LORA_UPDATE=1 ./serve_mistral5_nano.sh
+# 启用服务端 no-thinking 补丁 + 多 LoRA 挂载 + RL 热更新（RL Rollout 阶段禁用 MTP 防 GDP 漂移；生产推理保持默认 ENABLE_MTP=1）
+ENABLE_MTP=0 ENABLE_NOTHINK_PATCH=1 ENABLE_LORA=1 ALLOW_RUNTIME_LORA_UPDATE=1 ./serve_mistral5_nano.sh
 # 探针验证 no_think 策略与视觉输入
 python3 ../tools/mistral5_probe_nothink.py --api-base http://127.0.0.1:8001/v1 --model mistral5-nano
 ```
+
+## Qwen3.8-Flash-Next 量化基模 + 多 LoRA / RL 热更新（4×B300）
+
+面向 `nvidia/Qwen3.8-Flash-Next-NVFP4` 或 `FP8` 量化主干提供独立启动入口 [serve_qwen38_quant_lora.sh](serve_qwen38_quant_lora.sh)，支持 4×B300 **`DP4×TP1`（单卡 `TP_SIZE=1`）** 或 `TP_SIZE=2`、`--enable-lora`、`ALLOW_RUNTIME_LORA_UPDATE=1`（注入 `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True` 用于 2+2 分离式 RL Rollout）以及 `VLLM_STRICT_QUANT_SCHEME=1`（防静默反量化回退 BF16）：
+
+```bash
+# 仅打印命令
+DRY_RUN=1 ./serve_qwen38_quant_lora.sh
+# 启用单卡 TP1 + 多 LoRA + RL 热更新 + 严格量化校验
+TP_SIZE=1 ENABLE_LORA=1 ALLOW_RUNTIME_LORA_UPDATE=1 VLLM_STRICT_QUANT_SCHEME=1 \
+  ./serve_qwen38_quant_lora.sh
+```
+
+完整 4×B300 双模型 Quant-LoRA + SAPO 推理/训练方案见 [quant_lora_4xb300_unified.md](../docs/model_guide/quant_lora_4xb300_unified.md)。

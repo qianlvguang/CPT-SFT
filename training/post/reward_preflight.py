@@ -127,12 +127,50 @@ def _load_rl_rows(paths: list[Path], max_samples: int, seed: int = 42) -> list[d
     return selected
 
 
-def _eval_family(rows: list[dict[str, Any]], reward_func: str, min_gold_echo: float, strict: bool = False) -> dict[str, Any]:
+def _resolve_think_prefix(
+    gold_think: str,
+    sol: str,
+    meta: dict[str, Any],
+    think_tag_style: str = "auto",
+) -> str:
+    style = str(think_tag_style or "auto").strip().lower()
+    if style not in ("auto", "qwen", "mistral"):
+        raise ValueError(f"Unsupported think_tag_style={think_tag_style!r}; expected 'auto', 'qwen', or 'mistral'")
+    sol_u = str(sol or "").upper()
+    use_mistral = style == "mistral" or (
+        style == "auto"
+        and (
+            "[THINK]" in sol_u
+            or "[/THINK]" in sol_u
+            or str(meta.get("think_tag_style") or "").strip().lower() == "mistral"
+            or "empty_thinking_block" in meta
+        )
+    )
+    if use_mistral:
+        if gold_think:
+            return f"[THINK]\n{gold_think}\n[/THINK]\n"
+        if (
+            meta.get("empty_thinking_block") is True
+            or str(meta.get("reasoning_mode") or "").strip().lower() == "no_think"
+            or "[THINK]" in sol_u
+        ):
+            return "[THINK][/THINK]"
+        return ""
+    return f"<think>\n{gold_think}\n</think>\n" if gold_think else ""
+
+
+def _eval_family(
+    rows: list[dict[str, Any]],
+    reward_func: str,
+    min_gold_echo: float,
+    strict: bool = False,
+    think_tag_style: str = "auto",
+) -> dict[str, Any]:
     is_caption = reward_func in ("ip_caption_rl", "ip_fp_suppress", "ip_caption_judge_openai")
     is_audit = reward_func == "commodity_audit"
     is_v2 = reward_func in ("online_audit_v2", "ood_route_mixed")
     if not (is_caption or is_audit or is_v2):
-        return {"reward_func": reward_func, "skipped": True, "ok": (not strict)}
+        return {"reward_func": reward_func, "think_tag_style": think_tag_style, "skipped": True, "ok": (not strict)}
 
     variant_scores: dict[str, list[float]] = {
         "junk": [],
@@ -151,7 +189,7 @@ def _eval_family(rows: list[dict[str, Any]], reward_func: str, min_gold_echo: fl
         sol = str(row.get("solution") or "")
         meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
         gold_think, gold_ans, _, _ = _split_think_and_answer(sol)
-        think_prefix = f"<think>\n{gold_think}\n</think>\n" if gold_think else ""
+        think_prefix = _resolve_think_prefix(gold_think, sol, meta, think_tag_style=think_tag_style)
 
         if is_v2:
             raw_msgs = row.get("messages")
@@ -336,6 +374,7 @@ def _eval_family(rows: list[dict[str, Any]], reward_func: str, min_gold_echo: fl
 
     return {
         "reward_func": reward_func,
+        "think_tag_style": think_tag_style,
         "skipped": False,
         "n": n,
         "compared": compared_cnt,
@@ -358,11 +397,21 @@ def run_reward_preflight(
     samples: int = 108,
     min_gold_echo: float = 0.5,
     strict: bool = False,
+    think_tag_style: str = "auto",
 ) -> dict[str, Any]:
     rows = _load_rl_rows(paths, max_samples=samples)
-    results = [_eval_family(rows, rf, min_gold_echo=min_gold_echo, strict=strict) for rf in reward_funcs]
+    results = [
+        _eval_family(
+            rows,
+            rf,
+            min_gold_echo=min_gold_echo,
+            strict=strict,
+            think_tag_style=think_tag_style,
+        )
+        for rf in reward_funcs
+    ]
     ok = all(r["ok"] for r in results) if strict else all(r["ok"] for r in results if not r.get("skipped"))
-    return {"ok": ok, "results": results}
+    return {"ok": ok, "think_tag_style": think_tag_style, "results": results}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -372,6 +421,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--samples", type=int, default=108)
     parser.add_argument("--min-gold-echo", type=float, default=0.5)
     parser.add_argument("--strict", action="store_true", help="Fail if any reward function is skipped.")
+    parser.add_argument(
+        "--think-tag-style",
+        default="auto",
+        choices=("auto", "qwen", "mistral"),
+        help="Thinking tag style emitted for synthetic wrong/minimal_right variants.",
+    )
     args = parser.parse_args(argv)
     report = run_reward_preflight(
         args.dataset,
@@ -379,6 +434,7 @@ def main(argv: list[str] | None = None) -> int:
         samples=args.samples,
         min_gold_echo=args.min_gold_echo,
         strict=args.strict,
+        think_tag_style=args.think_tag_style,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["ok"] else 1

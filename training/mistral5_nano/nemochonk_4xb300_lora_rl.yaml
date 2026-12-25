@@ -1,10 +1,13 @@
-# 4xB300 Split-Topology Frozen-Base LoRA RL (GRPO / GSPO / OPD) Reference Config
+# 4xB300 Split-Topology Frozen-Base LoRA RL (SAPO-DAPO + TIS + CHORD) Config
 # Actor & Reference SHARE the exact same frozen MXFP4 base weights (0 extra Ref VRAM).
-# Rollout vLLM servers stay resident on official MXFP4 and hot-reload LoRA deltas only.
+# Rollout vLLM servers stay resident on official MXFP4 and hot-reload Tier-1 LoRA deltas only.
+# MTP is explicitly disabled during RL rollouts to prevent GDP linear-attention chunk-vs-recurrent
+# speculative drift (re-enable ENABLE_MTP=1 for production serving).
 
 experiment:
-  name: mistral5_nano_lora_rl_4xb300
-  algorithm: grpo
+  name: mistral5_nano_lora_rl_4xb300_sapo_chord
+  algorithm: sapo_dapo_chord
+  recipe: mistral5_online_audit_v2_dual
   base_model: mistralai/NemoChonk-Nano-95B-A7B-Preview
   init_lora_adapter: output/mistral5_lora_sft_4xb300
   output_dir: output/mistral5_lora_rl_4xb300
@@ -13,54 +16,110 @@ topology:
   mode: split_4xb300
   actor:
     gpus: [0, 1]
+    backend: nemo_rl_automodel
     strategy: fsdp2
     tp_size: 1
     cp_size: 1
     ep_size: 2
+    attn: fa4
+    gated_delta_product: cudnn
+    dispatcher: hybridep
     freeze_base: true
+    freeze_vision_tower: true
+    freeze_router: true
+    storage_guard: MXFP4ExpertStorageMixin
     share_base_with_reference: true
     disable_lora_for_ref_logprobs: true
+    peft:
+      tier: tier1_dense_safe
+      dim: 64
+      alpha: 128
+      dropout: 0.05
+      target_modules:
+        - "*_proj"
+      exclude_modules:
+        - "*vision*"
+        - "*router*"
+        - "*gate.weight"
+        - "*experts*"
   rollout:
     gpus: [2, 3]
     engine: vllm
     replicas: 2
     tensor_parallel_size: 1
     ports: [8001, 8002]
-    enable_mtp: true
+    # Disable MTP during RL rollout for GDP recurrent-state logprob parity; enable in serving.
+    enable_mtp: false
     enable_lora: true
     max_lora_rank: 64
+    return_logprobs: true
+    enable_nothink_patch: true
     allow_runtime_lora_updating: true
     env:
       VLLM_ALLOW_RUNTIME_LORA_UPDATING: "True"
+      MISTRAL5_NOTHINK_PATCH: "1"
 
 lora_sync:
   sync_every_step: 1
+  refit_mode: native_lora_delta
   delta_only: true
   expected_payload_mb: "50-300"
   never_merge_and_requantize: true
 
 rollout_sampling:
   group_size: 8
+  strict_per_group_mode_isolation: true
   max_prompt_len: 4096
   max_new_tokens: 512
   temperature: 0.7
   top_p: 0.95
+  dynamic_sample: true
+  max_resample_times: 3
+  overlong_filter: true
   mode_mix:
-    no_think: 0.80
-    effort_low: 0.20
+    no_think: 0.70
+    effort_low: 0.30
 
 reward:
-  correctness_weight: 1.0
-  abstention_weight: 1.0
-  format_weight: 0.2
+  bridge: training/mistral5_nano/reward_bridge.py
+  reward_funcs:
+    - online_audit_v2
+  think_tag_style: mistral
+  thinking_style: auto
+  mode_stratified_guard: true
+  reward_guard_abort: true
+  reward_guard_patience: 80
+  preflight_strict: true
   nothink_zero_leak_bonus: 0.2
   nothink_leak_penalty: -0.5
 
 optimization:
-  kl_beta: 0.02
-  clip_ratio: 0.2
-  lr: 2.0e-5
+  loss_type: sapo
+  importance_sampling_level: token
+  tau_pos: 1.0
+  tau_neg: 1.05
+  tis:
+    enabled: true
+    type: seq_mask_tis
+    cap: 3.0
+    seq_max_log_diff: 2.5
+    warn_kl_threshold: 0.03
+    abort_kl_threshold: 0.08
+  chord:
+    enabled: true
+    sft_dataset: data/mistral5_sft_nothink_70_30.jsonl
+    mu_peak: 0.4
+    mu_valley: 0.05
+    mu_decay_steps: 100
+    mu_schedule: cosine
+    enable_phi_function: true
+    per_row_empty_thinking_block: true
+  kl_beta: 0.01
+  kl_apply_modes:
+    - effort_low
+  lr: 1.0e-5
   warmup_ratio: 0.05
   max_grad_norm: 1.0
   total_steps: 500
-  save_every_steps: 100
+  save_every_steps: 64
+  save_total_limit: 12

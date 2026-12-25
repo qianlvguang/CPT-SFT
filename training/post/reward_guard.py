@@ -144,9 +144,63 @@ class RewardGuard:
         group_keys: list[Any] | None = None,
         verdict_scores: list[float] | None = None,
         extra_metrics: dict[str, float] | None = None,
+        mode_keys: list[str] | None = None,
     ) -> list[str]:
         if os.environ.get("REWARD_GUARD", "1") == "0":
             return []
+        n = len(scores)
+        if n == 0:
+            return []
+
+        if mode_keys is not None and len(mode_keys) == n and any(str(mk or "").strip() for mk in mode_keys):
+            buckets: dict[str, list[int]] = defaultdict(list)
+            for idx, raw_mk in enumerate(mode_keys):
+                mk = str(raw_mk or "").strip() or "default"
+                buckets[mk].append(idx)
+            combined_alerts: list[str] = []
+            for mk in sorted(buckets):
+                idxs = buckets[mk]
+                sub_scores = [scores[i] for i in idxs]
+                sub_lens = [lengths[i] for i in idxs] if len(lengths) == n else list(lengths)
+                sub_fmt = [format_fail[i] for i in idxs] if (format_fail is not None and len(format_fail) == n) else format_fail
+                sub_gk = [group_keys[i] for i in idxs] if (group_keys is not None and len(group_keys) == n) else None
+                sub_vs = [verdict_scores[i] for i in idxs] if (verdict_scores is not None and len(verdict_scores) == n) else None
+                sub_extra: dict[str, Any] = dict(extra_metrics or {})
+                sub_extra["mode"] = mk
+                stream_alerts = self._observe_single(
+                    f"{name}:{mk}",
+                    sub_scores,
+                    sub_lens,
+                    format_fail=sub_fmt,
+                    group_keys=sub_gk,
+                    verdict_scores=sub_vs,
+                    extra_metrics=sub_extra,
+                )
+                for a in stream_alerts:
+                    if a not in combined_alerts:
+                        combined_alerts.append(a)
+            return combined_alerts
+
+        return self._observe_single(
+            name,
+            scores,
+            lengths,
+            format_fail=format_fail,
+            group_keys=group_keys,
+            verdict_scores=verdict_scores,
+            extra_metrics=extra_metrics,
+        )
+
+    def _observe_single(
+        self,
+        name: str,
+        scores: list[float],
+        lengths: list[int],
+        format_fail: list[bool] | None = None,
+        group_keys: list[Any] | None = None,
+        verdict_scores: list[float] | None = None,
+        extra_metrics: dict[str, Any] | None = None,
+    ) -> list[str]:
         n = len(scores)
         if n == 0:
             return []

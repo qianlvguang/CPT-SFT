@@ -57,6 +57,20 @@ def _resolve_images(
     return out
 
 
+def render_assistant_content(
+    answer: str,
+    thinking_text: str,
+    *,
+    is_nothink: bool,
+) -> str:
+    """Renders explicit Mistral [THINK]...[/THINK] wrapper for RL/preflight inspection."""
+    ans = str(answer or "").strip()
+    if is_nothink:
+        return f"[THINK][/THINK]{ans}"
+    th = str(thinking_text or "").strip()
+    return f"[THINK]\n{th}\n[/THINK]\n{ans}" if th else f"[THINK][/THINK]{ans}"
+
+
 def convert_dataset(
     input_path: Path,
     output_path: Path,
@@ -66,6 +80,7 @@ def convert_dataset(
     image_root: Path = Path(DEFAULT_IMAGE_ROOT),
     validate_images: bool = False,
     system_prompt: str | None = None,
+    emit_rendered_think_tags: bool = False,
 ) -> dict[str, Any]:
     if not (0.0 <= nothink_ratio <= 1.0):
         raise ValueError(f"nothink_ratio must be in [0, 1], got {nothink_ratio}")
@@ -100,11 +115,17 @@ def convert_dataset(
                 image_rows += 1
 
             task_type = _infer_task_type(row)
-            is_nothink = rng.random() < nothink_ratio
+            # Honor explicit per-row override if present; otherwise draw per nothink_ratio.
+            if "empty_thinking_block" in row and isinstance(row["empty_thinking_block"], bool):
+                is_nothink = row["empty_thinking_block"]
+            else:
+                is_nothink = rng.random() < nothink_ratio
             reasoning_mode = "no_think" if is_nothink else "effort_low"
             thinking_text = "" if is_nothink else str(
                 row.get("thinking") or row.get("reasoning") or "先核对图文线索，再直接作答。"
             ).strip()
+            if not is_nothink and not thinking_text:
+                thinking_text = "先核对图文线索，再直接作答。"
 
             messages: list[dict[str, Any]] = []
             if system_prompt:
@@ -116,11 +137,27 @@ def convert_dataset(
             else:
                 user_content = prompt
             messages.append({"role": "user", "content": user_content})
+            assistant_content = (
+                render_assistant_content(answer, thinking_text, is_nothink=is_nothink)
+                if emit_rendered_think_tags
+                else answer
+            )
             messages.append(
                 {
                     "role": "assistant",
-                    "content": answer,
+                    "content": assistant_content,
                     "thinking": thinking_text,
+                    "empty_thinking_block": is_nothink,
+                }
+            )
+
+            existing_meta = dict(row["meta"]) if isinstance(row.get("meta"), dict) else {}
+            existing_meta.update(
+                {
+                    "reasoning_mode": reasoning_mode,
+                    "thinking_mode": "off" if is_nothink else "on",
+                    "empty_thinking_block": is_nothink,
+                    "think_tag_style": "mistral",
                 }
             )
 
@@ -132,6 +169,7 @@ def convert_dataset(
                 "reasoning_effort": "low",
                 "images": images,
                 "messages": messages,
+                "meta": existing_meta,
             }
             out_f.write(json.dumps(record, ensure_ascii=False) + "\n")
             mode_counts[reasoning_mode] += 1
@@ -156,6 +194,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--image-root", default=DEFAULT_IMAGE_ROOT)
     parser.add_argument("--validate-images", action="store_true")
     parser.add_argument("--system-prompt", default=None)
+    parser.add_argument(
+        "--emit-rendered-think-tags",
+        action="store_true",
+        help="Render [THINK]...[/THINK] directly into assistant content for RL/preflight workflows.",
+    )
     args = parser.parse_args(argv)
 
     stats = convert_dataset(
@@ -166,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
         image_root=Path(args.image_root),
         validate_images=args.validate_images,
         system_prompt=args.system_prompt,
+        emit_rendered_think_tags=args.emit_rendered_think_tags,
     )
     print(json.dumps(stats, ensure_ascii=False, indent=2))
     return 0

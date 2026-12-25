@@ -40,9 +40,16 @@ REWARD_VERSION = "online_audit/2.0.0-contract"
 # Compiled Patterns
 # ---------------------------------------------------------------------------
 
-_THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.S | re.I)
-_THINK_TAG_RE = re.compile(r"</?think>", re.I)
-_CTRL_TOKEN_RE = re.compile(r"<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>|#GOODS_TEXT_INFO#", re.I)
+_QWEN_THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.S | re.I)
+_MISTRAL_THINK_BLOCK_RE = re.compile(r"\[THINK\](.*?)\[/THINK\]", re.S | re.I)
+_THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>|\[THINK\](.*?)\[/THINK\]", re.S | re.I)
+_THINK_TAG_RE = re.compile(r"</?think>|\[/?THINK\]", re.I)
+_LEADING_EMPTY_MISTRAL_THINK_RE = re.compile(r"^\s*\[THINK\]\s*\[/THINK\]\s*", re.I)
+_CTRL_TOKEN_RE = re.compile(
+    r"<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>|#GOODS_TEXT_INFO#"
+    r"|\[/?INST\]|\[/?SYSTEM_PROMPT\]|\[TOOL_CALLS\]|</?s>",
+    re.I,
+)
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n(.*?)\n\s*```\s*$", re.S | re.I)
 _CJK_OR_WORD_RE = re.compile(r"[\u4e00-\u9fff]|[a-zA-Z0-9_]+")
 _RULE_ID_RE = re.compile(r"(?<![A-Za-z0-9_])(R\d{1,3})(?![A-Za-z0-9_])", re.I)
@@ -453,34 +460,79 @@ def split_think_and_answer_strict(
     thinking_mode: str = "auto",
     allow_implicit_open_think: bool = True,
 ) -> dict[str, Any]:
-    """Splits <think> and final answer with strict mode & control-token hygiene checks."""
+    """Splits <think>...</think> or Mistral [THINK]...[/THINK] and answer with strict hygiene checks."""
     s = str(text or "")
     ctrl_leak = bool(_CTRL_TOKEN_RE.search(s))
-    open_cnt = len(re.findall(r"<think>", s, re.I))
-    close_cnt = len(re.findall(r"</think>", s, re.I))
+    q_open = len(re.findall(r"<think>", s, re.I))
+    q_close = len(re.findall(r"</think>", s, re.I))
+    m_open = len(re.findall(r"\[THINK\]", s, re.I))
+    m_close = len(re.findall(r"\[/THINK\]", s, re.I))
+    open_cnt = q_open + m_open
+    close_cnt = q_close + m_close
+    has_qwen_tag = (q_open + q_close) > 0
+    has_mistral_tag = (m_open + m_close) > 0
     mode = str(thinking_mode or "auto").strip().lower()
     implicit_open = False
+    empty_think_block = False
+    think_tag_style = "none"
 
-    if open_cnt == 0 and close_cnt == 0:
+    if not has_qwen_tag and not has_mistral_tag:
         think_text, ans_text, has_think, balanced = "", s.strip(), False, True
-    elif open_cnt == 0 and close_cnt == 1 and allow_implicit_open_think:
-        idx = s.lower().find("</think>")
-        think_text = s[:idx].strip()
-        ans_text = s[idx + len("</think>") :].strip()
-        has_think, balanced, implicit_open = True, True, True
-    else:
-        balanced = open_cnt == close_cnt and open_cnt <= 1
-        thinks = _THINK_BLOCK_RE.findall(s)
-        ans_text = _THINK_BLOCK_RE.sub("", s).strip()
-        # Reject stray think tags left outside balanced block
-        if _THINK_TAG_RE.search(ans_text):
-            balanced = False
-            ans_text = _THINK_TAG_RE.sub("", ans_text).strip()
-        think_text = "\n".join(t.strip() for t in thinks).strip()
+    elif has_qwen_tag and has_mistral_tag:
+        # Cross-family mixed tags (e.g. <think>...[/THINK]) are strictly unbalanced.
+        think_tag_style = "mixed"
+        balanced = False
+        thinks = [
+            (m.group(1) if m.group(1) is not None else (m.group(2) or ""))
+            for m in _THINK_BLOCK_RE.finditer(s)
+        ]
+        ans_text = _THINK_TAG_RE.sub("", _THINK_BLOCK_RE.sub("", s)).strip()
+        think_text = "\n".join(t.strip() for t in thinks if t.strip()).strip()
         has_think = True
+    elif has_mistral_tag:
+        think_tag_style = "mistral"
+        lead_empty = _LEADING_EMPTY_MISTRAL_THINK_RE.match(s)
+        if m_open == 1 and m_close == 1 and lead_empty is not None:
+            think_text = ""
+            ans_text = s[lead_empty.end() :].strip()
+            has_think = False
+            balanced = True
+            empty_think_block = True
+        elif m_open == 0 and m_close == 1 and allow_implicit_open_think:
+            m_end = re.search(r"\[/THINK\]", s, re.I)
+            idx = m_end.start() if m_end is not None else 0
+            think_text = s[:idx].strip()
+            ans_text = s[idx + len("[/THINK]") :].strip()
+            has_think, balanced, implicit_open = True, True, True
+        else:
+            balanced = m_open == m_close and m_open <= 1
+            thinks = _MISTRAL_THINK_BLOCK_RE.findall(s)
+            ans_text = _MISTRAL_THINK_BLOCK_RE.sub("", s).strip()
+            if _THINK_TAG_RE.search(ans_text):
+                balanced = False
+                ans_text = _THINK_TAG_RE.sub("", ans_text).strip()
+            think_text = "\n".join(t.strip() for t in thinks).strip()
+            has_think = True
+    else:
+        think_tag_style = "qwen"
+        if q_open == 0 and q_close == 1 and allow_implicit_open_think:
+            idx = s.lower().find("</think>")
+            think_text = s[:idx].strip()
+            ans_text = s[idx + len("</think>") :].strip()
+            has_think, balanced, implicit_open = True, True, True
+        else:
+            balanced = q_open == q_close and q_open <= 1
+            thinks = _QWEN_THINK_BLOCK_RE.findall(s)
+            ans_text = _QWEN_THINK_BLOCK_RE.sub("", s).strip()
+            # Reject stray think tags left outside balanced block
+            if _THINK_TAG_RE.search(ans_text):
+                balanced = False
+                ans_text = _THINK_TAG_RE.sub("", ans_text).strip()
+            think_text = "\n".join(t.strip() for t in thinks).strip()
+            has_think = True
 
     if mode == "off":
-        mode_ok = (not has_think) and (open_cnt == 0) and (close_cnt == 0)
+        mode_ok = (not has_think) and balanced and ((open_cnt == 0 and close_cnt == 0) or empty_think_block)
     elif mode == "on":
         mode_ok = has_think and balanced and bool(think_text.strip()) and bool(ans_text)
     else:
@@ -492,6 +544,8 @@ def split_think_and_answer_strict(
         "has_think": has_think,
         "think_balanced": balanced,
         "implicit_open": implicit_open,
+        "empty_think_block": empty_think_block,
+        "think_tag_style": think_tag_style,
         "ctrl_leak": ctrl_leak,
         "mode_ok": mode_ok,
         "raw_has_think_tag": (open_cnt + close_cnt) > 0,
@@ -1715,11 +1769,15 @@ def score_online_audit_v2_detail(
         expected_root_type=contract.get("expected_root_type"),
     )
 
-    # Check if thinking-off violation, thinking-on omission, or control token leak occurred
+    # Check if thinking-off violation, thinking-on omission, or control token leak occurred.
+    # Leading empty [THINK][/THINK] (Mistral 5 Nano empty_thinking_block) is cleanly accepted in off mode.
+    off_mode_think_violation = (t_mode == "off") and (
+        sp["has_think"] or (sp["raw_has_think_tag"] and not sp.get("empty_think_block", False))
+    )
     strict_protocol_fail = (
         (parse_err is not None)
         or ctrl_leak
-        or (t_mode == "off" and sp["raw_has_think_tag"])
+        or off_mode_think_violation
         or (t_mode == "on" and (not has_think or not pred_think.strip()))
         or (not think_balanced)
     )
@@ -1740,7 +1798,7 @@ def score_online_audit_v2_detail(
             "substantive_score": fail_score,
             "tier": 0,
             "status": "format_fail",
-            "parse_error": parse_err or ("think_in_off_mode" if (t_mode == "off" and sp["raw_has_think_tag"]) else ("ctrl_leak" if ctrl_leak else "unbalanced_think")),
+            "parse_error": parse_err or ("think_in_off_mode" if off_mode_think_violation else ("ctrl_leak" if ctrl_leak else "unbalanced_think")),
             "format_fail": True,
             "contract_id": contract.get("contract_id", "unknown"),
             "reward_version": REWARD_VERSION,
@@ -2776,6 +2834,15 @@ class OnlineAuditV2ORM(ORM):
         rg = _load_reward_guard()
         if rg is not None:
             g_keys = _resolve_group_keys(completions, solution, kwargs)
+            raw_mode_keys = kwargs.get("mode_keys")
+            mode_keys: list[str] | None = None
+            if isinstance(raw_mode_keys, list) and len(raw_mode_keys) == n:
+                mode_keys = [str(mk or "").strip() for mk in raw_mode_keys]
+            elif any(isinstance(m, dict) and m.get("reasoning_mode") for m in metas):
+                mode_keys = [
+                    str((m.get("reasoning_mode") if isinstance(m, dict) else "") or "default").strip()
+                    for m in metas
+                ]
             rg.get_reward_guard().observe(
                 "online_audit_v2",
                 scores,
@@ -2783,6 +2850,7 @@ class OnlineAuditV2ORM(ORM):
                 [bool(d.get("format_fail")) for d in details],
                 group_keys=g_keys,
                 verdict_scores=substantive_scores,
+                mode_keys=mode_keys,
             )
             return rg.apply_deadband(
                 scores,

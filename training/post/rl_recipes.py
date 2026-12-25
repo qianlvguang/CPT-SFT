@@ -29,6 +29,14 @@ class PostRecipe:
     max_length: int | None = None
     beta: float | None = None
     enable_channel_loss: bool = False
+    backend: str = "megatron"
+    think_tag_style: str = "qwen"
+    tau_pos: float = 1.0
+    tau_neg: float = 1.05
+    tis_cap: float | None = None
+    seq_max_log_diff: float | None = None
+    nothink_ratio: float | None = None
+    enable_mtp_rollout: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -212,12 +220,94 @@ POST_RECIPES: dict[str, PostRecipe] = {
 }
 
 
+MISTRAL5_RL_RECIPES: dict[str, PostRecipe] = {
+    "mistral5_online_audit_v2_dual": PostRecipe(
+        recipe_id="mistral5_online_audit_v2_dual",
+        route="rl_chord",
+        rl_algo="sapo_dapo",
+        reward_funcs=("online_audit_v2",),
+        thinking_style="auto",
+        verdict_flat_deadband=0.05,
+        chord_mu_peak=0.4,
+        chord_mu_valley=0.05,
+        chord_mu_decay_steps=100,
+        save_steps=64,
+        save_total_limit=12,
+        image_max_token_num=2048,
+        reward_guard_abort=True,
+        reward_guard_patience=80,
+        auto_telemetry=True,
+        stage_tag="stage2",
+        lr=1e-5,
+        max_length=8192,
+        beta=0.01,
+        enable_channel_loss=False,
+        backend="nemo_rl_automodel",
+        think_tag_style="mistral",
+        tau_pos=1.0,
+        tau_neg=1.05,
+        tis_cap=3.0,
+        seq_max_log_diff=2.5,
+        nothink_ratio=0.70,
+        enable_mtp_rollout=False,
+        summary=(
+            "Mistral 5 Nano 4xB300 双模式（70% no_think + 30% effort_low）线上审核 LoRA-RL："
+            "SAPO-DAPO + TIS(cap=3.0) + CHORD + online_audit_v2（[THINK] 兼容 + 分模式 RewardGuard）"
+        ),
+    ),
+    "mistral5_online_audit_v2_gentle_lady": PostRecipe(
+        recipe_id="mistral5_online_audit_v2_gentle_lady",
+        route="rl_chord",
+        rl_algo="sapo_dapo",
+        reward_funcs=("online_audit_v2",),
+        thinking_style="gentle_lady",
+        verdict_flat_deadband=0.0,
+        chord_mu_peak=0.4,
+        chord_mu_valley=0.05,
+        chord_mu_decay_steps=100,
+        save_steps=64,
+        save_total_limit=12,
+        image_max_token_num=2048,
+        reward_guard_abort=True,
+        reward_guard_patience=80,
+        auto_telemetry=True,
+        stage_tag="stage2",
+        lr=1e-5,
+        max_length=8192,
+        beta=0.01,
+        enable_channel_loss=False,
+        backend="nemo_rl_automodel",
+        think_tag_style="mistral",
+        tau_pos=1.0,
+        tau_neg=1.05,
+        tis_cap=3.0,
+        seq_max_log_diff=2.5,
+        nothink_ratio=0.70,
+        enable_mtp_rollout=False,
+        summary=(
+            "Mistral 5 Nano 4xB300 双模式温婉大小姐风格版线上审核 LoRA-RL："
+            "SAPO-DAPO + TIS(cap=3.0) + CHORD + online_audit_v2 + gentle_lady"
+        ),
+    ),
+}
+
+
 def resolve_post_recipe(name: str) -> PostRecipe:
     key = str(name or "").strip().lower()
     if key in POST_RECIPES:
         return POST_RECIPES[key]
-    raise ValueError(f"Unknown --recipe={name!r}; expected one of {sorted(POST_RECIPES)}")
+    if key in MISTRAL5_RL_RECIPES:
+        return MISTRAL5_RL_RECIPES[key]
+    all_keys = sorted(set(POST_RECIPES) | set(MISTRAL5_RL_RECIPES))
+    raise ValueError(f"Unknown --recipe={name!r}; expected one of {all_keys}")
 
 
-def list_post_recipes() -> list[dict[str, Any]]:
-    return [r.to_dict() for r in POST_RECIPES.values()]
+def list_post_recipes(*, include_mistral5: bool = False) -> list[dict[str, Any]]:
+    items = [r.to_dict() for r in POST_RECIPES.values()]
+    if include_mistral5:
+        items.extend(r.to_dict() for r in MISTRAL5_RL_RECIPES.values())
+    return items
+
+
+def list_mistral5_rl_recipes() -> list[dict[str, Any]]:
+    return [r.to_dict() for r in MISTRAL5_RL_RECIPES.values()]
