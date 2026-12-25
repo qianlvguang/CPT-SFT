@@ -10,9 +10,13 @@
 3. **`qwen38_flash_next`（Qwen3.8-Flash-Next MoE + 51B PLE）**：48 层（36 GDN + 12 QSA），512 专家 Top-10 + 共享专家，`num_kv_heads=2`
 4. **`mistral5_nano`（Mistral 5 Nano / NemoChonk-Nano-95B-A7B）**：95.2B 总参 / 6.7B 激活，72 子层 GDP 线性注意力 + 512 专家 Top-10 + 共享专家（原生 MXFP4/MXFP8/BF16）；采用 **4×B300 冻结基模 LoRA（`NeMo AutoModel` + `vLLM --enable-lora`）**，详见 [`docs/model_guide/mistral5_nano_4xb300_lora.md`](docs/model_guide/mistral5_nano_4xb300_lora.md)
 
-## 两阶段训练架构
-- **Stage 1 — 知识注入 CPT（`training/cpt/run_cpt.sh`）**：基于 `megatron pt` + 分模型 LoRA 挂载预设，支持 `adam` / `dist_muon`、WSD 调度、PLE 卸载/门控微调及 Router 护栏。目标格式见 [`schema/cpt_data_format.md`](schema/cpt_data_format.md)。
-- **Stage 2 — 可切换后训练 `SFT ⇄ RL`（`training/post/run_post.sh`）**：内置 `--recipe` 场景预设（`sft_coldstart` / `ip_fp_suppress` / `ip_caption_full` / `ood_rule_audit`），支持 `GSPO-DAPO + CHORD`、离线景观门禁（`reward_preflight.py`）、Pass@K 边界筛选（`filter_rl_boundary.py`）、运行时崩塌熔断（`reward_guard.py`）与 Pareto 选档评估（`eval_caption_rl.py`）。详见 [`docs/sft_to_rl_guide.md`](docs/sft_to_rl_guide.md)。
+## 四阶段训练主线（`Qwen3.8-Flash-Next`）
+完整蓝图与各阶段职责边界见 [`docs/four_stage_pipeline_guide.md`](docs/four_stage_pipeline_guide.md)。本仓库重点维护 **Stage 1（CPT）** 与 **Stage 3（通用回调：SFT 主线 + 可选 SFT→RL 扩展）**，同时提供 Stage 2 契约/预设并完整保留全部 GRPO/SAPO/CHORD RL 路线；Stage 4（专项 OPD 蒸馏）由下游外部环节承接。
+
+- **Stage 1 — 四源 Caption CPT（`training/cpt/run_cpt.sh`，本仓核心）**：原图 / 生图 / 商品正负例 / 通用四通道 `megatron pt` + 分模型 LoRA 挂载预设，支持 `--expected-channels`、`adam` / `dist_muon`、WSD 调度、PLE 卸载/门控微调及 Router 护栏。目标格式见 [`schema/cpt_data_format.md`](schema/cpt_data_format.md)。
+- **Stage 2 — 全域审核模版同分布 SFT（契约与预设支持）**：线上商品图/实拍图（多图 + 单图）+ 全域真实审核模版（`--recipe sft_audit_indist`、`--lora-preset post_sft_multimodal`、`prompt_audit_mode=multimodal`）。
+- **Stage 3 — 通用能力 / 智力回调（`training/post/run_post.sh`，本仓核心）**：主力走 `--recipe sft_general_callback`（低 LR + 密存盘 + 分通道监控，`--lora-preset post_callback`）；同时保留 `--recipe rl_general_callback` 与既有 RL 预设（`online_audit_v2` / `online_audit_v2_gentle_lady` / `ip_fp_suppress` / `ip_caption_full` / `ood_rule_audit`），支持将可验证子集由 SFT 迁入 `SAPO-DAPO / GSPO-DAPO + CHORD`。详见 [`docs/post_training_alignment_guide.md`](docs/post_training_alignment_guide.md) 与 [`docs/sft_to_rl_guide.md`](docs/sft_to_rl_guide.md)。
+- **Stage 4 — 专项 OPD 蒸馏（下游外部环节）**：面向未参与 Stage 2 联合训练或指标不达标模版，承接 Stage 3 合并权重与回归基线（本仓不维护本地 OPD 代码）。
 
 ## 快速验证（离线 Dry-Run）
 ```bash

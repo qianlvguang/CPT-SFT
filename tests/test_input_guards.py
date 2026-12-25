@@ -81,3 +81,37 @@ class InputGuards(unittest.TestCase):
             self.assertFalse(miss_res["ok"])
             self.assertTrue(any(e["code"] == "missing_image" for e in miss_res["errors"]))
 
+    def test_post_multi_image_and_length_stats(self):
+        with tempfile.TemporaryDirectory() as temp:
+            p = Path(temp) / "post_mm.jsonl"
+            rows = [
+                {
+                    "sample_id": "t0",
+                    "channel": "general_text",
+                    "messages": [{"role": "user", "content": "问题"}, {"role": "assistant", "content": "回答"}],
+                },
+                {
+                    "sample_id": "t1",
+                    "channel": "stage2_replay",
+                    "images": ["a.png"],
+                    "messages": [{"role": "user", "content": "<image>\n看图"}, {"role": "assistant", "content": "单图回答"}],
+                },
+                {
+                    "sample_id": "t2",
+                    "channel": "stage2_replay",
+                    "images": ["a.png", "b.png", "c.png"],
+                    "messages": [{"role": "user", "content": "<image><image><image>\n多图对比"}, {"role": "assistant", "content": "多图回答"}],
+                },
+            ]
+            p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+            res = validate_post_jsonl([p], mode="sft", max_length=1024, tok_per_image=512)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["train"]["rows_text_only"], 1)
+            self.assertEqual(res["train"]["rows_single_image"], 1)
+            self.assertEqual(res["train"]["rows_multi_image"], 1)
+            self.assertEqual(res["train"]["max_images_per_row"], 3)
+            self.assertEqual(res["train"]["rows_over_max_length"], 1)
+            self.assertEqual(res["train"]["channel_ratios"]["stage2_replay"], round(2 / 3, 4))
+            self.assertEqual(res["train"]["channel_ratios"]["general_text"], round(1 / 3, 4))
+            self.assertTrue(any(w["code"] == "exceeds_max_length" for w in res["warnings"]))
+

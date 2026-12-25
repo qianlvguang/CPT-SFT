@@ -116,6 +116,11 @@ def build_cpt_plan(args: argparse.Namespace) -> dict[str, Any]:
         image_tokens = int(os.environ.get("IMAGE_MAX_TOKEN_NUM", "16384"))
     if image_tokens <= 0:
         raise ValueError("image-max-token-num must be positive")
+    if profile.family_id == "qwen38_flash_next" and image_tokens > 4096:
+        warnings.append(
+            f"IMAGE_MAX_TOKEN_NUM={image_tokens} > 4096 on qwen38_flash_next 4-source caption CPT "
+            "significantly increases visual token cost; consider 2048-4096 unless fine-grained OCR requires higher."
+        )
     env: dict[str, str] = {
         "CUDA_VISIBLE_DEVICES": cuda_devs,
         "NPROC_PER_NODE": str(gpus),

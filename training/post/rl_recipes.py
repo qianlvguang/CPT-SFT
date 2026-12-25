@@ -24,6 +24,11 @@ class PostRecipe:
     reward_guard_patience: int | None
     auto_telemetry: bool
     summary: str
+    stage_tag: str = "stage2"
+    lr: float | None = None
+    max_length: int | None = None
+    beta: float | None = None
+    enable_channel_loss: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -137,6 +142,72 @@ POST_RECIPES: dict[str, PostRecipe] = {
         reward_guard_patience=80,
         auto_telemetry=True,
         summary="Stage 2b v2.0 温婉大小姐风格版：CHORD + SAPO-DAPO + 契约硬约束优先 + 优雅从容措辞奖励",
+    ),
+    "sft_audit_indist": PostRecipe(
+        recipe_id="sft_audit_indist",
+        route="sft",
+        rl_algo="gspo",
+        reward_funcs=(),
+        thinking_style="auto",
+        verdict_flat_deadband=None,
+        chord_mu_peak=0.5,
+        chord_mu_valley=0.05,
+        chord_mu_decay_steps=100,
+        save_steps=128,
+        save_total_limit=8,
+        image_max_token_num=2048,
+        reward_guard_abort=False,
+        reward_guard_patience=None,
+        auto_telemetry=False,
+        stage_tag="stage2",
+        max_length=16384,
+        enable_channel_loss=True,
+        summary="Stage 2 主力：全域线上审核模版同分布 SFT（实拍/商品图，单图+多图混合，控制单图视觉预算防截断）",
+    ),
+    "sft_general_callback": PostRecipe(
+        recipe_id="sft_general_callback",
+        route="sft",
+        rl_algo="gspo",
+        reward_funcs=(),
+        thinking_style="auto",
+        verdict_flat_deadband=None,
+        chord_mu_peak=0.5,
+        chord_mu_valley=0.05,
+        chord_mu_decay_steps=100,
+        save_steps=64,
+        save_total_limit=12,
+        image_max_token_num=2048,
+        reward_guard_abort=False,
+        reward_guard_patience=None,
+        auto_telemetry=False,
+        stage_tag="stage3",
+        lr=5e-6,
+        max_length=8192,
+        enable_channel_loss=True,
+        summary="Stage 3 主力：通用能力与智力回调 SFT（少量 Stage 2 分层回放 + 通用 SFT，低 LR 密存盘 + 分通道监控防退化）",
+    ),
+    "rl_general_callback": PostRecipe(
+        recipe_id="rl_general_callback",
+        route="rl_chord",
+        rl_algo="sapo_dapo",
+        reward_funcs=("commodity_audit",),
+        thinking_style="auto",
+        verdict_flat_deadband=0.0,
+        chord_mu_peak=0.4,
+        chord_mu_valley=0.1,
+        chord_mu_decay_steps=100,
+        save_steps=64,
+        save_total_limit=12,
+        image_max_token_num=2048,
+        reward_guard_abort=True,
+        reward_guard_patience=80,
+        auto_telemetry=True,
+        stage_tag="stage3",
+        lr=3e-6,
+        max_length=8192,
+        beta=0.02,
+        enable_channel_loss=False,
+        summary="Stage 3 可选 RL 扩展：将部分可验证/高价值回调样本由 SFT 迁入 CHORD + SAPO-DAPO（带 KL 锚与高 SFT 托底防通用回退）",
     ),
 }
 

@@ -1,7 +1,7 @@
-# 后训练目标数据格式规范（Stage 2：`SFT` ⇄ `RL [GSPO / CHORD]`）
+# 后训练目标数据格式规范（Stage 2 / Stage 3：`SFT` ⇄ `RL [GSPO / CHORD]`）
 
-本框架支持对**同一份原始 SFT 数据**一键切换三条后训练路线：
-- `--route sft`：`megatron sft`（传统监督微调）
+本框架适用于四阶段训练主线（见 [`docs/four_stage_pipeline_guide.md`](../docs/four_stage_pipeline_guide.md)）中的 **Stage 2（全域审核模版同分布多图/单图 SFT）** 与 **Stage 3（通用回调 SFT 及可选 SFT→RL 扩展）**，支持对**同一份原始 SFT 数据**一键切换三条后训练路线：
+- `--route sft`：`megatron sft`（传统监督微调，支持 `--enable-channel-loss` 分通道监控）
 - `--route rl_sapo`：自动将 SFT 数据 RL 化后运行 `megatron rlhf --rlhf_type grpo --loss_type sapo --tau_pos 1 --tau_neg 1.05 --importance_sampling_level token`（Qwen 推荐的软门控 SAPO）
 - `--route rl_gspo`：自动将 SFT 数据 RL 化后运行 `megatron rlhf --rlhf_type grpo --importance_sampling_level sequence`（GSPO）
 - `--route rl_chord`：叠加 `--chord_sft_dataset` 动态 SFT 锚定；主力 RL 配方（`online_audit_v2`、`online_audit_v2_gentle_lady`、`ood_rule_audit`、`ip_fp_suppress`、`ip_caption_full`）默认采用 **`CHORD + SAPO-DAPO`**（亦可通过 `--rl-algo gspo_dapo` 一键切回）
@@ -17,7 +17,10 @@
 | `meta` | 否 | `dict` | 供商品审核奖励函数等 RL 插件读取的结构化元信息（见第 3 节）。 |
 | `sample_id` / `id` | 否 | `str` | 样本唯一标识。 |
 | `group_id` | 否 | `str` | 实体/商品分组键，用于防泄漏校验。 |
-| `channel` | 否 | `str` | 通道标签。 |
+| `channel` | 否 | `str` | 通道标签（Stage 3 回调推荐：`stage2_replay`、`general_text`、`general_mm`；搭配 `--enable_channel_loss true` 分路监控回放与通用 loss）。 |
+
+### Stage 2 多图/单图校验提示
+- 全域审核模版会复用相同 `user` prompt 文本，调用 `validate_post_dataset.py` 时请传 `--prompt-audit-mode multimodal`（按 `prompt + images + group_id` 联合哈希审计泄漏），并配合 `--max-length 16384` 检查单图/多图占比与潜在截断。
 
 ---
 

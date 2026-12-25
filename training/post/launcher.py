@@ -20,6 +20,7 @@ from training.common.profiles import resolve_model_profile, validate_topology_an
 from training.post.reward_preflight import run_reward_preflight
 from training.post.rl_recipes import list_post_recipes, resolve_post_recipe
 from training.post.sft_to_rl import convert_sft_jsonl_to_rl
+from training.post.validate_post_dataset import validate_post_jsonl
 
 
 def _apply_recipe_and_defaults(args: argparse.Namespace) -> argparse.Namespace:
@@ -61,8 +62,17 @@ def _apply_recipe_and_defaults(args: argparse.Namespace) -> argparse.Namespace:
         args.reward_guard_patience = recipe.reward_guard_patience
     if getattr(args, "reward_telemetry_path", None) is None and recipe is not None and recipe.auto_telemetry:
         args.reward_telemetry_path = str(Path(args.output_dir) / "reward_telemetry.jsonl")
+    if getattr(args, "max_length", None) is None:
+        args.max_length = recipe.max_length if (recipe is not None and recipe.max_length is not None) else 8192
+    if getattr(args, "beta", None) is None:
+        args.beta = recipe.beta if (recipe is not None and recipe.beta is not None) else 0.0
+    ecl = getattr(args, "enable_channel_loss", "auto")
+    if ecl == "auto":
+        args.enable_channel_loss_resolved = bool(recipe.enable_channel_loss) if recipe is not None else False
+    else:
+        args.enable_channel_loss_resolved = str(ecl).lower() == "true"
+    args.recipe_lr = recipe.lr if recipe is not None else None
     return args
-from training.post.validate_post_dataset import validate_post_jsonl
 
 
 def _parse_bool_override(val: str, default: bool) -> bool:
@@ -132,8 +142,15 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
     freeze_vit = _parse_bool_override(args.freeze_vit, preset.freeze_vit)
     freeze_aligner = _parse_bool_override(args.freeze_aligner, preset.freeze_aligner)
 
-    default_lr = (preset.rl_lr or preset.lr) if is_rl else preset.lr
+    recipe_lr = getattr(args, "recipe_lr", None)
+    default_lr = recipe_lr if recipe_lr is not None else ((preset.rl_lr or preset.lr) if is_rl else preset.lr)
     lr = args.lr if args.lr is not None else default_lr
+    aligner_lr = getattr(args, "aligner_lr", None) if getattr(args, "aligner_lr", None) is not None else preset.aligner_lr
+    if args.optimizer == "dist_muon" and aligner_lr is not None:
+        warnings.append(
+            "optimizer=dist_muon does not support --aligner_lr parameter group; omitting it automatically."
+        )
+        aligner_lr = None
     mbs = args.mbs if args.mbs is not None else topo.micro_batch_size
     gbs = args.gbs if args.gbs is not None else topo.global_batch_size
 
@@ -216,6 +233,15 @@ def build_post_plan(args: argparse.Namespace) -> dict[str, Any]:
         "--save_total_limit", str(args.save_total_limit),
         "--logging_steps", str(args.logging_steps),
     ])
+    if not freeze_aligner and aligner_lr is not None:
+        cmd.extend(["--aligner_lr", f"{aligner_lr:g}"])
+    if not is_rl and getattr(args, "enable_channel_loss_resolved", False):
+        cmd.extend(["--enable_channel_loss", "true"])
+    if not is_rl and getattr(args, "recipe", None) in ("sft_audit_indist", "sft_general_callback") and image_max_tokens > 4096:
+        warnings.append(
+            f"IMAGE_MAX_TOKEN_NUM={image_max_tokens} > 4096 in {args.recipe} risks multi-image sequence truncation; "
+            "consider 2048-4096."
+        )
     if recompute_gran != "none":
         cmd.extend(["--recompute_granularity", recompute_gran])
         if recompute_gran == "full" and topo.recompute_method:
@@ -416,8 +442,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--optimizer", default="adam", choices=("adam", "dist_muon"))
     parser.add_argument("--mbs", type=int, default=None)
     parser.add_argument("--gbs", type=int, default=None)
-    parser.add_argument("--max-length", type=int, default=8192)
+    parser.add_argument("--max-length", type=int, default=None)
     parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--aligner-lr", type=float, default=None)
+    parser.add_argument("--enable-channel-loss", default="auto", choices=("auto", "true", "false"))
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--save-steps", type=int, default=None)
     parser.add_argument("--save-total-limit", type=int, default=None)
@@ -439,7 +467,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--async-generate", default="auto", choices=("auto", "true", "false"))
     parser.add_argument("--num-generations", type=int, default=4)
     parser.add_argument("--num-iterations", type=int, default=1)
-    parser.add_argument("--beta", type=float, default=0.0)
+    parser.add_argument("--beta", type=float, default=None)
     parser.add_argument("--epsilon", type=float, default=None)
     parser.add_argument("--epsilon-high", type=float, default=None)
     parser.add_argument("--dynamic-sample", default="auto", choices=("auto", "true", "false"))

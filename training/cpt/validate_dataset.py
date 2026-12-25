@@ -13,6 +13,12 @@ from typing import Any
 
 FORBIDDEN_CONTROL_RE = re.compile(r"<\|im_start\|>|<\|im_end\|>|</?think>", re.I)
 RASTER_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+RECOMMENDED_CPT_CHANNELS = (
+    "caption_orig",
+    "caption_gen",
+    "caption_audit_merch",
+    "caption_general",
+)
 
 
 def estimate_tokens(text: str, num_images: int = 0, tok_per_image: int = 512) -> int:
@@ -43,6 +49,8 @@ def _validate_split(
     hashes: set[str] = set()
     total_rows = 0
     mm_rows = 0
+    multi_image_rows = 0
+    max_images_per_row = 0
     over_len_rows = 0
 
     for path in paths:
@@ -112,6 +120,10 @@ def _validate_split(
 
                 if images:
                     mm_rows += 1
+                    if len(images) > 1:
+                        multi_image_rows += 1
+                    if len(images) > max_images_per_row:
+                        max_images_per_row = len(images)
                     for img in images:
                         ext = Path(img).suffix.lower()
                         if ext == ".svg":
@@ -150,6 +162,8 @@ def _validate_split(
         "rows_total": total_rows,
         "rows_multimodal": mm_rows,
         "rows_text_only": total_rows - mm_rows,
+        "rows_multi_image": multi_image_rows,
+        "max_images_per_row": max_images_per_row,
         "rows_over_max_length": over_len_rows,
         "channels": dict(channels),
         "sample_ids": sample_ids,
@@ -167,6 +181,7 @@ def validate_cpt_jsonl(
     check_images: bool = False,
     image_root: Path | None = None,
     require_image_prefix: bool = False,
+    expected_channels: list[str] | None = None,
 ) -> dict[str, Any]:
     errors, warnings, train_stats = _validate_split(
         dataset_paths,
@@ -175,6 +190,22 @@ def validate_cpt_jsonl(
         image_root=image_root,
         require_image_prefix=require_image_prefix,
     )
+    total_train = train_stats["rows_total"]
+    channel_ratios = (
+        {k: round(v / total_train, 4) for k, v in train_stats["channels"].items()}
+        if total_train > 0
+        else {}
+    )
+    if expected_channels:
+        for ch in expected_channels:
+            ch_s = str(ch).strip()
+            if ch_s and train_stats["channels"].get(ch_s, 0) == 0:
+                warnings.append({
+                    "file": "train",
+                    "line": 0,
+                    "code": "missing_expected_channel",
+                    "detail": f"Expected channel '{ch_s}' has 0 rows in train dataset",
+                })
     val_summary: dict[str, Any] | None = None
     if val_paths:
         v_err, v_warn, val_stats = _validate_split(
@@ -210,8 +241,11 @@ def validate_cpt_jsonl(
             "rows_total": train_stats["rows_total"],
             "rows_multimodal": train_stats["rows_multimodal"],
             "rows_text_only": train_stats["rows_text_only"],
+            "rows_multi_image": train_stats["rows_multi_image"],
+            "max_images_per_row": train_stats["max_images_per_row"],
             "rows_over_max_length": train_stats["rows_over_max_length"],
             "channels": train_stats["channels"],
+            "channel_ratios": channel_ratios,
         },
         "val": val_summary,
         "errors": errors[:50],
@@ -227,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-images", action="store_true")
     parser.add_argument("--image-root", type=Path, default=None)
     parser.add_argument("--require-image-prefix", action="store_true")
+    parser.add_argument("--expected-channels", nargs="*", default=None)
     parser.add_argument("--report", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -237,6 +272,7 @@ def main(argv: list[str] | None = None) -> int:
         check_images=args.check_images,
         image_root=args.image_root,
         require_image_prefix=args.require_image_prefix,
+        expected_channels=args.expected_channels,
     )
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)

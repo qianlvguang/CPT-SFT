@@ -132,6 +132,29 @@ class TestCPTProfilesAndLauncher(unittest.TestCase):
         self.assertEqual(res["counts_by_subsystem"].get("routed_expert", 0), 0)
         self.assertEqual(res["counts_by_subsystem"].get("router", 0), 0)
 
+    def test_qwen38_image_token_warning(self) -> None:
+        args_hi = parse_args([
+            "--model-family", "qwen38_flash_next",
+            "--gpus", "8",
+            "--model", "/mock/fn",
+            "--dataset", "schema/examples/cpt_multimodal_example.jsonl",
+            "--image-max-token-num", "8192",
+            "--train-iters", "50",
+        ])
+        plan_hi = build_cpt_plan(args_hi)
+        self.assertTrue(any("IMAGE_MAX_TOKEN_NUM=8192" in w for w in plan_hi["warnings"]))
+
+        args_ok = parse_args([
+            "--model-family", "qwen38_flash_next",
+            "--gpus", "8",
+            "--model", "/mock/fn",
+            "--dataset", "schema/examples/cpt_multimodal_example.jsonl",
+            "--image-max-token-num", "2048",
+            "--train-iters", "50",
+        ])
+        plan_ok = build_cpt_plan(args_ok)
+        self.assertFalse(any("IMAGE_MAX_TOKEN_NUM=" in w for w in plan_ok["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

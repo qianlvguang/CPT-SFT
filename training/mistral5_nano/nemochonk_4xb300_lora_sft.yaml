@@ -51,7 +51,7 @@ peft:
     - "*router*"
     - "*gate.weight"
   # Tier 2 (Optional heavy knowledge injection on 512 routed experts):
-  #   Use training/frozen_mxfp4_lora.py FrozenMXFP4GroupedLinear (rank 8-16),
+  #   Use training/mistral5_nano/frozen_mxfp4_lora.py FrozenMXFP4GroupedLinear (rank 8-16),
   #   and verify target vLLM --enable-lora supports 3D MoE expert LoRA before serving.
 
 loss_fn:

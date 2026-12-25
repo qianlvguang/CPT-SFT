@@ -1,5 +1,7 @@
 # Stage 2：后训练操作手册（SFT → 压 FP Caption RL → OOD 规则 RL）
 
+> **在四阶段训练主线中的位置**（见 [`four_stage_pipeline_guide.md`](four_stage_pipeline_guide.md)）：本文记录仓库完整保留的 `GRPO / GSPO-DAPO / CHORD` RL 工具链与奖励插件，供 **Stage 3 可选的 SFT→RL 扩展**（`--recipe rl_general_callback`）以及专项压 FP / OOD 规则 RL 按需调用。
+
 本框架针对 **「看图识 IP/载体 → 压制二创误召回（FP）→ 匹配业务规则」** 真实生产场景，提供开箱即用的 `--recipe` 场景预设、发射前离线景观门禁（`reward_preflight.py`）、Pass@K 边界筛选器（`filter_rl_boundary.py`）、运行时崩塌熔断（`reward_guard.py`）与 Pareto 选档评估（`eval_caption_rl.py`）。
 
 ---

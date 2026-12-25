@@ -34,7 +34,17 @@ class TestRLRecipesAndFPWorkflow(unittest.TestCase):
         recipes = list_post_recipes()
         self.assertEqual(
             {r["recipe_id"] for r in recipes},
-            {"sft_coldstart", "ip_fp_suppress", "ip_caption_full", "ood_rule_audit", "online_audit_v2", "online_audit_v2_gentle_lady"},
+            {
+                "sft_coldstart",
+                "sft_audit_indist",
+                "sft_general_callback",
+                "rl_general_callback",
+                "ip_fp_suppress",
+                "ip_caption_full",
+                "ood_rule_audit",
+                "online_audit_v2",
+                "online_audit_v2_gentle_lady",
+            },
         )
 
         # ip_fp_suppress recipe defaults
@@ -84,6 +94,51 @@ class TestRLRecipesAndFPWorkflow(unittest.TestCase):
             "--sft-dataset", "schema/examples/sft_audit_example.jsonl",
         ]))
         self.assertIn("commodity_audit", ood_plan["cmd"])
+
+        # sft_audit_indist (Stage 2 in-distribution multi-image SFT + post_sft_multimodal)
+        s2_plan = build_post_plan(parse_args([
+            "--recipe", "sft_audit_indist",
+            "--model-family", "qwen38_flash_next",
+            "--lora-preset", "post_sft_multimodal",
+            "--gpus", "8",
+            "--model", "/mock/stage1_merged",
+            "--sft-dataset", "schema/examples/sft_audit_example.jsonl",
+        ]))
+        self.assertEqual(s2_plan["cmd"][:2], ["megatron", "sft"])
+        self.assertEqual(s2_plan["cmd"][s2_plan["cmd"].index("--max_length") + 1], "16384")
+        self.assertEqual(s2_plan["env"]["IMAGE_MAX_TOKEN_NUM"], "2048")
+        self.assertEqual(s2_plan["cmd"][s2_plan["cmd"].index("--enable_channel_loss") + 1], "true")
+        self.assertEqual(s2_plan["cmd"][s2_plan["cmd"].index("--aligner_lr") + 1], "3e-06")
+
+        # sft_general_callback (Stage 3 general callback SFT + post_callback)
+        s3_sft_plan = build_post_plan(parse_args([
+            "--recipe", "sft_general_callback",
+            "--model-family", "qwen38_flash_next",
+            "--lora-preset", "post_callback",
+            "--gpus", "8",
+            "--model", "/mock/stage2_merged",
+            "--sft-dataset", "schema/examples/sft_audit_example.jsonl",
+        ]))
+        self.assertEqual(s3_sft_plan["cmd"][:2], ["megatron", "sft"])
+        self.assertEqual(s3_sft_plan["cmd"][s3_sft_plan["cmd"].index("--lr") + 1], "5e-06")
+        self.assertEqual(s3_sft_plan["cmd"][s3_sft_plan["cmd"].index("--save_steps") + 1], "64")
+        self.assertEqual(s3_sft_plan["cmd"][s3_sft_plan["cmd"].index("--enable_channel_loss") + 1], "true")
+        self.assertNotIn("--aligner_lr", s3_sft_plan["cmd"])
+
+        # rl_general_callback (Stage 3 optional SFT->RL extension)
+        s3_rl_plan = build_post_plan(parse_args([
+            "--recipe", "rl_general_callback",
+            "--model-family", "qwen38_flash_next",
+            "--gpus", "8",
+            "--model", "/mock/stage2_merged",
+            "--sft-dataset", "schema/examples/sft_audit_example.jsonl",
+            "--vllm-mode", "server",
+        ]))
+        self.assertEqual(s3_rl_plan["route"], "rl_chord")
+        self.assertEqual(s3_rl_plan["cmd"][s3_rl_plan["cmd"].index("--beta") + 1], "0.02")
+        self.assertEqual(s3_rl_plan["cmd"][s3_rl_plan["cmd"].index("--lr") + 1], "3e-06")
+        self.assertIn("--chord_sft_dataset", s3_rl_plan["cmd"])
+        self.assertEqual(s3_rl_plan["env"]["REWARD_GUARD_ABORT"], "1")
 
     def test_ip_fp_suppress_orm_and_telemetry(self) -> None:
         self.assertIn("ip_fp_suppress", cap_orms)
